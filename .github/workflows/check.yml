@@ -1,0 +1,13 @@
+name: Check plugin
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node --check showoff.js
+      - run: python3 -B -m unittest -v
