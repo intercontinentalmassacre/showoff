@@ -4,7 +4,8 @@ import os
 import re
 import time
 from threading import Lock
-from urllib.parse import urlencode, urlsplit
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -157,6 +158,49 @@ def vk_available(video):
     return video.get("can_view") not in (0, "0") and not any(video.get(key) for key in flags)
 
 
+def positive_int(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}", value.strip()):
+        value = int(value)
+    if type(value) is int and value > 0:
+        return value
+
+
+def https_thumbnail(value):
+    return value if web_url(value) and urlsplit(value).scheme == "https" else ""
+
+
+def vk_thumbnail(video):
+    for key in ("image", "first_frame"):
+        images = video.get(key)
+        if not isinstance(images, list):
+            continue
+        candidates = []
+        for image in images:
+            if not isinstance(image, dict):
+                continue
+            url = https_thumbnail(image.get("url"))
+            if url:
+                width = positive_int(image.get("width")) or 0
+                height = positive_int(image.get("height")) or 0
+                candidates.append((width < 320, abs(width - 320), abs(width * 9 - height * 16), url))
+        if candidates:
+            return min(candidates, key=lambda image: image[:3])[3]
+    return ""
+
+
+def video_metadata(video, source):
+    thumbnail = https_thumbnail(video.get("thumbnail_url")) if source == "rutube" else vk_thumbnail(video)
+    fields = {"thumbnail": thumbnail}
+    for key in ("season", "episode"):
+        value = positive_int(video.get(key))
+        if value is not None:
+            fields[key] = value
+    title = video.get("episode_title")
+    if isinstance(title, str) and title.strip():
+        fields["episodeTitle"] = title.strip()
+    return fields
+
+
 def search(source, query):
     result = []
     seen = set()
@@ -184,7 +228,7 @@ def search(source, query):
         title = video.get("title")
         if video_id not in seen and isinstance(title, str) and title.strip():
             result.append({"id": video_id, "title": title.strip(), "author": author or "",
-                           "duration": video.get("duration") or 0})
+                           "duration": video.get("duration") or 0, **video_metadata(video, source)})
             seen.add(video_id)
         if len(result) == LIMIT:
             break
@@ -233,35 +277,114 @@ def vk_embed_stream(player):
                 return direct
 
 
-def resolve(source, video_id):
+def rutube_sources(video_id):
+    payload = fetch_json("https://rutube.ru/api/play/options/%s/?format=json" % video_id)
+    access = payload.get("acl_access")
+    if (not rutube_available(payload) or payload.get("has_video") == 0
+            or isinstance(access, dict) and access.get("allowed") == 0):
+        raise VideoError("RUTUBE ограничил доступ к этому видео.")
+    if payload.get("drm_token"):
+        raise VideoError("Для этого видео RUTUBE требует DRM.")
+    options = payload.get("video_balancer")
+    if not isinstance(options, dict):
+        return []
+    sources = {}
+    for key, extension in (("m3u8", "m3u8"), ("hls", "m3u8"), ("default", None), ("mp4", "mp4")):
+        url = options.get(key)
+        if not web_url(url):
+            continue
+        detected = urlsplit(url).path.lower().rsplit(".", 1)[-1]
+        if detected in ("m3u8", "mp4"):
+            extension = detected
+        if extension:
+            sources.setdefault(url, extension)
+    return list(sources.items())
+
+
+def hls_lines(url):
+    try:
+        lines = fetch(url).decode("utf-8-sig").splitlines()
+    except HTTPError as error:
+        error.close()
+        return []
+    except (URLError, TimeoutError, UnicodeError):
+        return []
+    if lines and lines[0].strip() == "#EXTM3U":
+        return lines
+    return []
+
+
+def rutube_qualities(sources):
+    variants = {}
+    for url, extension in sources:
+        if extension != "m3u8":
+            continue
+        lines = hls_lines(url)
+        # Отдельные аудио и субтитры подключаются через исходный мастер-плейлист.
+        if any(line.startswith("#EXT-X-MEDIA:") for line in lines):
+            continue
+        for line, child in zip(lines, lines[1:]):
+            if not line.startswith("#EXT-X-STREAM-INF:") or not child.strip() or child.startswith("#"):
+                continue
+            height = re.search(r"\bRESOLUTION=\d+x(\d+)\b", line, re.I)
+            codecs = re.search(r'\bCODECS="([^"]+)"', line, re.I)
+            if not height or not codecs or re.search(r"[:,]AUDIO=", line, re.I):
+                continue
+            if not all(re.search(codec, codecs[1], re.I) for codec in (r"\bavc[13]\.", r"\bmp4a\.")):
+                continue
+            child_url = urljoin(url, child.strip())
+            if web_url(child_url):
+                children = variants.setdefault(int(height[1]), [])
+                if child_url not in children:
+                    children.append(child_url)
+    return variants
+
+
+def vk_videos(video_id):
+    owner_id, item_id = video_id.split("_")
+    for video in vk("get", videos=video_id):
+        if not isinstance(video, dict) or not vk_available(video):
+            continue
+        if str(video.get("owner_id", owner_id)) == owner_id and str(video.get("id", item_id)) == item_id:
+            yield video
+
+
+def vk_qualities(files):
+    if not isinstance(files, dict):
+        return {}
+    return {int(key[4:]): url for key, url in files.items()
+            if re.fullmatch(r"mp4_[1-9][0-9]{0,8}", key) and web_url(url)}
+
+
+def qualities(source, video_id):
     if source == "rutube":
-        url = "https://rutube.ru/api/play/options/%s/?format=json" % video_id
-        payload = fetch_json(url)
-        access = payload.get("acl_access")
-        if (not rutube_available(payload) or payload.get("has_video") == 0
-                or isinstance(access, dict) and access.get("allowed") == 0):
-            raise VideoError("RUTUBE ограничил доступ к этому видео.")
-        if payload.get("drm_token"):
-            raise VideoError("Для этого видео RUTUBE требует DRM.")
-        options = payload.get("video_balancer")
-        if isinstance(options, dict):
-            for key, extension in (("m3u8", "m3u8"), ("hls", "m3u8"), ("default", None), ("mp4", "mp4")):
-                value = options.get(key)
-                if web_url(value):
-                    path = urlsplit(value).path.lower()
-                    detected = path.rsplit(".", 1)[-1]
-                    if detected in ("m3u8", "mp4"):
-                        return value, detected
-                    if extension:
-                        return value, extension
+        heights = rutube_qualities(rutube_sources(video_id))
     else:
-        owner_id, item_id = video_id.split("_")
-        for video in vk("get", videos=video_id):
-            if not isinstance(video, dict) or not vk_available(video):
+        video = next(vk_videos(video_id), {})
+        heights = vk_qualities(video.get("files"))
+    return sorted(heights, reverse=True)
+
+
+def resolve(source, video_id, quality=None):
+    if source == "rutube":
+        sources = rutube_sources(video_id)
+        if quality is None and sources:
+            return sources[0]
+        if quality is not None:
+            for url in rutube_qualities(sources).get(quality, []):
+                if any(line.startswith("#EXTINF:") for line in hls_lines(url)):
+                    return url, "m3u8"
+    else:
+        for video in vk_videos(video_id):
+            files = video.get("files")
+            if quality is not None:
+                url = vk_qualities(files).get(quality)
+                if url:
+                    return url, "mp4"
                 continue
-            if str(video.get("owner_id", owner_id)) != owner_id or str(video.get("id", item_id)) != item_id:
-                continue
-            direct = vk_stream(video.get("files")) or vk_embed_stream(video.get("player"))
+            direct = vk_stream(files) or vk_embed_stream(video.get("player"))
             if direct:
                 return direct
+    if quality is not None:
+        raise VideoError("Для этого ролика недоступно выбранное качество.")
     raise VideoError("Источник не выдал доступный HLS или MP4. Выберите другой ролик.")

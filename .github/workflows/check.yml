@@ -10,5 +10,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: node --check showoff.js
-      - run: node --test test_vk_transport.cjs
+      - run: node --test test_*.cjs
       - run: python3 -B -m unittest -v

@@ -13,6 +13,7 @@ function startSearch(personalToken) {
     const calls = [];
     let Component;
     const element = {
+        addClass() { return this; },
         empty() { return this; },
         append() { return this; },
         text() { return this; },
@@ -35,7 +36,7 @@ function startSearch(personalToken) {
         Listener: {follow() {}},
         SettingsApi: {addComponent() {}, addParam() {}},
         Component: {add(name, ctor) { Component = ctor; }},
-        Scroll: class { render() { return element; } append() {} minus() {} },
+        Scroll: class { render() { return element; } body() { return element; } append() {} minus() {} },
         Explorer: class { render() { return element; } appendFiles() {} }
     };
     vm.runInNewContext(plugin, {

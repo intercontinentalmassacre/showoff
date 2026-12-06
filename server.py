@@ -16,7 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
-from providers import HEADERS, RUTUBE_ID, VK_ID, VideoError, resolve, search, web_url
+from providers import HEADERS, RUTUBE_ID, VK_ID, VideoError, positive_int, qualities, resolve, search, web_url
 
 KEY = secrets.token_bytes(32)
 PLUGIN = Path(__file__).with_name("showoff.js")
@@ -120,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
                 except (ValueError, UnicodeError):
                     return self.json({"error": "Неверная ссылка."}, 403)
                 self.relay(url, extension, expiry)
-            elif req.path in ("/search", "/play"):
+            elif req.path in ("/search", "/play", "/qualities"):
                 params = parse_qs(req.query)
                 source = params.get("source", [""])[0]
                 if source not in ("rutube", "vk"):
@@ -134,7 +134,13 @@ class Handler(BaseHTTPRequestHandler):
                     video_id = params.get("id", [""])[0]
                     if not (RUTUBE_ID if source == "rutube" else VK_ID).fullmatch(video_id):
                         return self.json({"error": "Некорректный ID видео."}, 400)
-                    url, ext = resolve(source, video_id)
+                    if req.path == "/qualities":
+                        return self.json({"qualities": qualities(source, video_id)})
+                    value = params.get("quality", ["auto"])[0]
+                    quality = positive_int(value)
+                    if value != "auto" and quality is None:
+                        return self.json({"error": "Некорректное качество."}, 400)
+                    url, ext = resolve(source, video_id, quality)
                     self.json({"path": "/media/" + media_link(url, ext, int(time.time()) + 86400)})
             else:
                 self.json({"error": "Адрес не найден."}, 404)

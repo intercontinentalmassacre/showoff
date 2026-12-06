@@ -1,11 +1,15 @@
 import json
 import os
+import threading
 import time
 import unittest
+from http.server import ThreadingHTTPServer
 from unittest.mock import call, patch
-from urllib.request import Request
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import providers
+import server
 
 
 class ProviderTests(unittest.TestCase):
@@ -145,6 +149,90 @@ class ProviderTests(unittest.TestCase):
                     with self.assertRaises(providers.ConfigurationError):
                         providers.search("vk", "Название")
                 fetch.assert_called_once()
+
+    def test_rutube_search_normalizes_preview_and_episode_metadata(self):
+        source = {
+            "id": "a" * 32,
+            "title": "Сериал, 2 сезон, 03 серия — Полное название",
+            "thumbnail_url": "https://pic.rutube.example/cover.jpg",
+            "season": "2",
+            "episode": 3,
+            "episode_title": "  Полное название  ",
+        }
+        with patch.object(providers, "fetch_json", return_value={"results": [source]}):
+            item = providers.search("rutube", "Сериал")[0]
+        self.assertEqual(item["title"], source["title"])
+        self.assertEqual(item["thumbnail"], source["thumbnail_url"])
+        self.assertEqual((item["season"], item["episode"], item["episodeTitle"]), (2, 3, "Полное название"))
+
+    def test_vk_preview_uses_row_size_and_falls_back_to_first_frame(self):
+        cover = "https://cdn.example/cover-320.jpg"
+        frame = "https://cdn.example/frame-480.jpg"
+        images = [
+            {"width": 1280, "height": 720, "url": "https://cdn.example/cover-1280.jpg"},
+            {"width": 320, "height": 240, "url": "https://cdn.example/cover-square.jpg"},
+            {"width": "320", "height": 180, "url": cover},
+            {"width": 320, "height": 180, "url": "http://cdn.example/insecure.jpg"},
+        ]
+        video = {"image": images, "first_frame": [{"width": 480, "height": 270, "url": frame}],
+                 "episodes": [{"time": 0, "text": "Первая глава"}]}
+        self.assertEqual(providers.video_metadata(video, "vk"), {"thumbnail": cover})
+        video["image"] = [{"url": "data:image/jpeg;base64,abc"}, None]
+        self.assertEqual(providers.video_metadata(video, "vk"), {"thumbnail": frame})
+
+    def test_rutube_reports_only_muxed_qualities_and_resolves_exact_variant(self):
+        master = "https://cdn.example/master.m3u8"
+        selected = "https://cdn.example/720.m3u8"
+        playlist = (
+            b'#EXTM3U\n'
+            b'#EXT-X-STREAM-INF:RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2"\n360.m3u8\n'
+            b'#EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2"\n720.m3u8\n'
+            b'#EXT-X-STREAM-INF:RESOLUTION=1920x1080,CODECS="avc1.640029"\nvideo-only.m3u8\n'
+        )
+        video = {"video_balancer": {"m3u8": master}}
+        bodies = {master: playlist, selected: b"#EXTM3U\n#EXTINF:4,\npart.ts\n"}
+        with patch.object(providers, "fetch_json", return_value=video):
+            with patch.object(providers, "fetch", side_effect=bodies.__getitem__):
+                self.assertEqual(providers.qualities("rutube", "a" * 32), [720, 360])
+                self.assertEqual(providers.resolve("rutube", "a" * 32), (master, "m3u8"))
+                self.assertEqual(providers.resolve("rutube", "a" * 32, 720), (selected, "m3u8"))
+                with self.assertRaisesRegex(providers.VideoError, "выбранное качество"):
+                    providers.resolve("rutube", "a" * 32, 1080)
+
+    def test_rutube_keeps_master_with_separate_audio_in_auto(self):
+        master = "https://cdn.example/master.m3u8"
+        playlist = (
+            b'#EXTM3U\n'
+            b'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",URI="sound.m3u8"\n'
+            b'#EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2",AUDIO="sound"\n720.m3u8\n'
+        )
+        with patch.object(providers, "fetch_json", return_value={"video_balancer": {"m3u8": master}}):
+            with patch.object(providers, "fetch", return_value=playlist):
+                self.assertEqual(providers.qualities("rutube", "a" * 32), [])
+                self.assertEqual(providers.resolve("rutube", "a" * 32), (master, "m3u8"))
+
+    def test_quality_endpoint_returns_levels_and_play_selects_progressive_vk_file(self):
+        audio_video = "https://cdn.example/720.mp4"
+        master = "https://cdn.example/multitrack.m3u8"
+        video = {"owner_id": -42, "id": 7, "files": {"mp4_720": audio_video, "hls_fmp4": master}}
+        with ThreadingHTTPServer(("127.0.0.1", 0), server.Handler) as httpd:
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = "http://127.0.0.1:%s" % httpd.server_port
+            query = "?source=vk&id=-42_7"
+            try:
+                with patch.object(providers, "vk", return_value=[video]):
+                    with urlopen(base + "/qualities" + query) as response:
+                        self.assertEqual(json.load(response), {"qualities": [720]})
+                    for quality, expected in (("", (master, "m3u8")), ("&quality=720", (audio_video, "mp4"))):
+                        with urlopen(base + "/play" + query + quality) as response:
+                            signed_path = json.load(response)["path"]
+                        self.assertEqual(server.unpack_link(signed_path.split("/")[-1])[:2], expected)
+                    with self.assertRaises(HTTPError) as invalid:
+                        urlopen(base + "/play" + query + "&quality=high")
+                    with invalid.exception as error:
+                        self.assertEqual(error.code, 400)
+            finally:
+                httpd.shutdown()
 
 
 if __name__ == "__main__":

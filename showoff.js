@@ -61,6 +61,41 @@
             !video.converting && !video.upcoming && String(video.can_view) !== '0' && video.can_view !== false;
     }
 
+    function positiveInt(value) {
+        if (typeof value === 'string' && /^[0-9]{1,9}$/.test($.trim(value))) value = Number(value);
+        return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : 0;
+    }
+
+    function httpsThumbnail(value) {
+        return httpUrl(value) && /^https:/i.test(value) ? value : '';
+    }
+
+    function vkThumbnail(video) {
+        var groups = [video.image, video.first_frame];
+        for (var i = 0; i < groups.length; i++) {
+            if (!Array.isArray(groups[i])) continue;
+            var images = groups[i].filter(function (image) { return image && httpsThumbnail(image.url); });
+            images.sort(function (a, b) {
+                var aw = positiveInt(a.width), bw = positiveInt(b.width);
+                return Number(aw < 320) - Number(bw < 320) || Math.abs(aw - 320) - Math.abs(bw - 320) ||
+                    Math.abs(aw * 9 - positiveInt(a.height) * 16) - Math.abs(bw * 9 - positiveInt(b.height) * 16);
+            });
+            if (images.length) return images[0].url;
+        }
+        return '';
+    }
+
+    function videoMetadata(video, rutube) {
+        var fields = {thumbnail: rutube ? httpsThumbnail(video.thumbnail_url) : vkThumbnail(video)};
+        var season = positiveInt(video.season), episode = positiveInt(video.episode);
+        if (season) fields.season = season;
+        if (episode) fields.episode = episode;
+        if (typeof video.episode_title === 'string' && $.trim(video.episode_title)) {
+            fields.episodeTitle = $.trim(video.episode_title);
+        }
+        return fields;
+    }
+
     function directRequest(path, params) {
         var d = $.Deferred();
         var network = new Lampa.Reguest();
@@ -72,6 +107,8 @@
         });
         var rutube = params.source === 'rutube';
         var searching = path === '/search';
+        var listingQualities = path === '/qualities';
+        var selectedQuality = positiveInt(params.quality);
 
         function fail(message, retryable) {
             d.reject({responseJSON: {error: message, retryable: retryable !== false}});
@@ -96,18 +133,25 @@
                 if (!available(video)) return;
                 var id = rutube ? video.id : video.owner_id + '_' + video.id;
                 var valid = rutube ? /^[0-9a-f]{32}$/.test(id) : /^-?[1-9]\d*_[1-9]\d*$/.test(id);
-                if (!valid || seen[id] || !video.title || items.length >= 20) return;
+                var title = typeof video.title === 'string' ? $.trim(video.title) : '';
+                if (!valid || seen[id] || !title || items.length >= 20) return;
                 seen[id] = true;
-                items.push({id: id, title: video.title, duration: video.duration || 0,
-                    author: rutube && video.author ? video.author.name : video.owner_name || ''});
+                var item = videoMetadata(video, rutube);
+                item.id = id;
+                item.title = title;
+                item.duration = video.duration || 0;
+                item.author = (rutube && video.author ? video.author.name : video.owner_name) || '';
+                items.push(item);
             });
             d.resolve({items: items});
         }
 
-        function stream(value) {
-            if (httpUrl(value)) d.resolve({url: value});
+        function stream(value, nativePlayer) {
+            if (httpUrl(value)) d.resolve(nativePlayer ? {url: value, native_player: true} : {url: value});
             else fail(noStream);
         }
+
+        function qualityUnavailable() { fail('Для этого ролика недоступно выбранное качество.'); }
 
         function openRutube(options) {
             var fallback = options['default'];
@@ -121,20 +165,27 @@
             function nextMaster() {
                 var master = hls.shift();
                 if (!master) {
+                    if (listingQualities) return d.resolve({qualities: []});
+                    if (selectedQuality) return qualityUnavailable();
                     if (httpUrl(mp4)) return stream(mp4);
                     return fail('RUTUBE не отдал доступный плейлист этого ролика. Попробуйте другой результат.');
                 }
                 get(master, null, function (text) {
                     if (!/^\s*#EXTM3U/.test(text)) return nextMaster();
                     // Мастер нужен плееру для подключения отдельных звуковых дорожек и субтитров.
-                    if (/#EXT-X-MEDIA:/.test(text) || !/#EXT-X-STREAM-INF:/.test(text)) return ready(master);
+                    if (/#EXT-X-MEDIA:/.test(text) || !/#EXT-X-STREAM-INF:/.test(text)) {
+                        if (listingQualities || selectedQuality) return nextMaster();
+                        return ready(master);
+                    }
                     var target = parseInt(Lampa.Storage.field('video_quality_default'), 10) || 1080;
                     var variants = [];
                     var entry = /#EXT-X-STREAM-INF:([^\r\n]*)\r?\n([^#\r\n]+)/g;
                     var match;
                     while ((match = entry.exec(text))) {
                         var height = /RESOLUTION=\d+x(\d+)/i.exec(match[1]);
-                        if (!height || !/avc[13]/i.test(match[1])) continue;
+                        var codecs = /\bCODECS="([^"]+)"/i.exec(match[1]);
+                        if (!height || !codecs || !/\bavc[13]\./i.test(codecs[1]) || !/\bmp4a\./i.test(codecs[1]) ||
+                                /[:,]AUDIO=/i.test(',' + match[1])) continue;
                         var child = $.trim(match[2]);
                         if (!httpUrl(child)) {
                             try { child = new URL(child, master).href; }
@@ -142,7 +193,19 @@
                         }
                         if (httpUrl(child)) variants.push({height: Number(height[1]), url: child});
                     }
-                    if (!variants.length) return ready(master);
+                    if (!variants.length) {
+                        if (listingQualities || selectedQuality) return nextMaster();
+                        return ready(master);
+                    }
+                    if (listingQualities) {
+                        var heights = variants.map(function (variant) { return variant.height; });
+                        return d.resolve({qualities: heights.filter(function (height, i) {
+                            return heights.indexOf(height) === i;
+                        }).sort(function (a, b) { return b - a; })});
+                    }
+                    if (selectedQuality) {
+                        variants = variants.filter(function (variant) { return variant.height === selectedQuality; });
+                    }
                     variants.sort(function (a, b) {
                         if ((a.height <= target) !== (b.height <= target)) return a.height <= target ? -1 : 1;
                         return a.height <= target ? b.height - a.height : a.height - b.height;
@@ -183,7 +246,19 @@
         function openVkVideo(items, guest) {
             var video = items[0] || {};
             if (!available(video) || video.owner_id + '_' + video.id !== params.id) return fail(noStream);
-            var url = vkStream(video.files || {});
+            var files = video.files || {};
+            if (listingQualities) {
+                var heights = Object.keys(files).filter(function (key) {
+                    return /^mp4_[1-9][0-9]{0,8}$/.test(key) && httpUrl(files[key]);
+                }).map(function (key) { return Number(key.slice(4)); });
+                return d.resolve({qualities: heights.sort(function (a, b) { return b - a; })});
+            }
+            if (selectedQuality) {
+                var mp4 = files['mp4_' + selectedQuality];
+                if (!httpUrl(mp4)) return qualityUnavailable();
+                return stream(mp4, true);
+            }
+            var url = vkStream(files);
             if (url) return guest ? guestStream(video.files) : stream(url);
             if (!/^https:\/\/(?:vk\.com|vk\.ru|vkvideo\.ru)\/video_ext\.php\?/.test(video.player)) return fail(noStream);
             get(video.player, null, function (html) {
@@ -240,6 +315,10 @@
             });
         }
 
+        if (path === '/play' && params.quality && params.quality !== 'auto' && !selectedQuality) {
+            fail('Некорректное качество.');
+            return xhr;
+        }
         if (rutube && searching) {
             get('https://rutube.ru/api/search/video/?perpage=20&query=' + encodeURIComponent(params.q),
                 null, function (data) { results(data.results); });
@@ -270,18 +349,107 @@
         return xhr;
     }
 
-    function videoNumbers(video) {
+    function episodeParts(video) {
         var title = String(video.title || '');
-        var compact = /\bs\s*0*(\d{1,3})[.\s_-]*e\s*0*(\d{1,4})\b/i.exec(title) ||
-            /\b0*(\d{1,3})x0*(\d{1,4})\b/i.exec(title);
-        var season = /(?:^|[^\d])0*(\d{1,3})\s*(?:-?й\s*)?сезон(?:а|е|ом|ы|ов)?/i.exec(title) ||
-            /сезон(?:а|е|ом|ы|ов)?\s*[:№#-]?\s*0*(\d{1,3})/i.exec(title);
-        var remaining = season ? title.slice(0, season.index) + ' ' + title.slice(season.index + season[0].length) : title;
-        var episode = /(?:^|[^\d])0*(\d{1,4})\s*(?:-?я\s*)?сери(?:я|и|ю|ей|й)/i.exec(remaining) ||
-            /сери(?:я|и|ю|ей|й)\s*[:№#-]?\s*0*(\d{1,4})/i.exec(remaining);
-        var sn = Number(video.season || (compact && compact[1]) || (season && season[1]));
-        var en = Number(video.episode || (compact && compact[2]) || (episode && episode[1]));
-        return {season: sn > 0 && isFinite(sn) ? sn : null, episode: en > 0 && isFinite(en) ? en : null};
+        var compact = /\bs\s*0*(\d{1,3})[.\s_-]*e\s*0*(\d{1,4})(?:\s*[-–—]\s*(?:e\s*)?0*(\d{1,4})(?![\dp]))?\b/i.exec(title) ||
+            /\b0*(\d{1,3})x0*(\d{1,4})(?:\s*[-–—]\s*(?:0*\d{1,3}x)?0*(\d{1,4})(?![\dp]))?\b/i.exec(title);
+        var reversed = /(?:сери(?:я|и|ю|ей|й)|\bepisodes?)\s*[:№#-]?\s*0*(\d{1,4})(?:\s*[-–—]\s*0*(\d{1,4})(?![\dp]))?\s*[,.:№#-]*\s*(?:сезон(?:а|е|ом|ы|ов)?|\bseason)\s*[:№#-]?\s*0*(\d{1,3})/i.exec(title);
+        var season = /(?:^|[^\d])0*(\d{1,3})\s*(?:-?й\s*)?(?:сезон(?:а|е|ом|ы|ов)?|season\b)/i.exec(title) ||
+            /(?:сезон(?:а|е|ом|ы|ов)?|\bseason)\s*[:№#-]?\s*0*(\d{1,3})/i.exec(title);
+        var remaining = compact ? title.slice(0, compact.index) + ' ' + title.slice(compact.index + compact[0].length) : title;
+        if (!compact && reversed) remaining = title.slice(0, reversed.index) + ' ' + title.slice(reversed.index + reversed[0].length);
+        else if (!compact && season) remaining = title.slice(0, season.index) + ' ' + title.slice(season.index + season[0].length);
+        var episode = /(?:^|[^\d])0*(\d{1,4})(?:\s*[-–—]\s*0*(\d{1,4})(?![\dp]))?\s*(?:-?я\s*)?(?:сери(?:я|и|ю|ей|й)|episodes?\b)/i.exec(remaining) ||
+            /(?:сери(?:я|и|ю|ей|й)|\bepisodes?)\s*[:№#-]?\s*0*(\d{1,4})(?:\s*[-–—]\s*(?:сери(?:я|и|ю|ей|й)\s*)?0*(\d{1,4})(?![\dp]))?/i.exec(remaining);
+        if (episode && !compact) remaining = remaining.slice(0, episode.index) + ' ' + remaining.slice(episode.index + episode[0].length);
+        var explicitSeason = Number(video.season);
+        var explicitEpisode = Number(video.episode);
+        var sn = explicitSeason || Number(compact ? compact[1] : reversed ? reversed[3] : season && season[1]);
+        var parsedEpisode = Number(compact ? compact[2] : reversed ? reversed[1] : episode && episode[1]);
+        var en = explicitEpisode || parsedEpisode;
+        var rangeEnd = Number(video.episodeEnd || video.episode_end || (compact ? compact[3] : reversed ? reversed[2] : episode && episode[2]));
+        if (explicitEpisode && parsedEpisode && explicitEpisode !== parsedEpisode && !video.episodeEnd && !video.episode_end) rangeEnd = 0;
+        return {
+            season: sn > 0 && isFinite(sn) ? sn : null,
+            episode: en > 0 && isFinite(en) ? en : null,
+            end: en > 0 && rangeEnd > en && isFinite(rangeEnd) ? rangeEnd : null,
+            remaining: remaining
+        };
+    }
+
+    function videoNumbers(video) {
+        var parts = episodeParts(video);
+        return {season: parts.season, episode: parts.episode, end: parts.end};
+    }
+
+    function episodeLabel(video, seriesTitle, numbers) {
+        numbers = numbers || videoNumbers(video);
+        if (!numbers.episode) return String(video.title || '');
+        var label = numbers.end ? 'Серии ' + numbers.episode + '–' + numbers.end : 'Серия ' + numbers.episode;
+        var name = String(video.episodeTitle || '').trim();
+        if (!name) {
+            name = episodeParts(video).remaining;
+            var series = String(seriesTitle || '').trim();
+            if (series && name.slice(0, series.length).toLowerCase() === series.toLowerCase() &&
+                    !/[A-Za-zА-Яа-яЁё0-9]/.test(name.charAt(series.length))) name = name.slice(series.length);
+            name = name.replace(/\b(?:2160|1440|1080|720|480|360)p\b/ig, '')
+                .replace(/[([{]\s*[,.;|:–—-]*\s*[)\]}]/g, '')
+                .replace(/^[\s:;,.|/\\_–—()[\]{}-]+|[\s:;,.|/\\_–—()[\]{}-]+$/g, '').trim();
+        }
+        return name ? label + ' · ' + name : label;
+    }
+
+    var watchedStorage = 'showoff_watched';
+    var nativeWatch;
+    var playbackObserved = false;
+
+    function watchedProfile() {
+        var account = Lampa.Storage.get('account', {});
+        var profile = account && account.profile;
+        return watchedStorage + (profile && profile.id ? '_' + encodeURIComponent(profile.id) : '');
+    }
+
+    function setWatched(watch, watched) {
+        var entries = Lampa.Storage.get(watch.storage, {}) || {};
+        if (!!entries[watch.key] === watched) return;
+        if (watched) entries[watch.key] = true;
+        else delete entries[watch.key];
+        Lampa.Storage.set(watch.storage, entries);
+    }
+
+    function reachedEnd(time, duration) {
+        return isFinite(time) && isFinite(duration) && duration > 0 && time / duration >= 0.9;
+    }
+
+    function observePlayback() {
+        if (playbackObserved) return;
+        playbackObserved = true;
+        var playerEvents = Lampa.Player.listener;
+        if (playerEvents) playerEvents.follow('start', function (data) {
+            var videoEvents = Lampa.PlayerVideo && Lampa.PlayerVideo.listener;
+            if (!videoEvents || !data.showoffWatch) return;
+            function complete() { setWatched(data.showoffWatch, true); }
+            function progress(event) {
+                if (reachedEnd(event.current, event.duration)) complete();
+            }
+            function detach() {
+                videoEvents.remove('timeupdate', progress);
+                videoEvents.remove('ended', complete);
+                playerEvents.remove('destroy', detach);
+            }
+            videoEvents.follow('timeupdate', progress);
+            videoEvents.follow('ended', complete);
+            playerEvents.follow('destroy', detach);
+        });
+        if (Lampa.Timeline && Lampa.Timeline.listener) Lampa.Timeline.listener.follow('update', function (event) {
+            var data = event.data;
+            var watch = nativeWatch && data && nativeWatch.entries[data.hash];
+            if (!watch || !data.road) return;
+            var road = data.road;
+            // Android can report guessed completion for episodes skipped in its playlist.
+            var ended = nativeWatch.single && road.percent === 100 && road.time === 0 && road.duration === 0;
+            if (ended || reachedEnd(road.time, road.duration)) setWatched(watch, true);
+        });
     }
 
     function ResultList(object) {
@@ -291,6 +459,7 @@
         var pending = [];
         var lastFocus;
         var playRequest;
+        var qualityRequest;
         var closed = false;
         var series = !!object.series;
         var seriesView = 'seasons';
@@ -358,30 +527,273 @@
             return minutes ? minutes + ' мин' : Math.floor(seconds) + ' с';
         }
 
-        function play(source, video, item) {
-            if (playRequest || !current()) return;
+        function watchKey(episode) {
+            if (!series || !episode) return;
+            if (episode.season && episode.number) {
+                var card = object.movie || {};
+                var show = card.id ? [card.source || 'tmdb', card.id] :
+                    $.trim(String(object.seriesTitle || object.search || '')).toLowerCase();
+                return JSON.stringify([show, episode.season, episode.number]);
+            }
+            return JSON.stringify([episode.source.id, episode.video.id]);
+        }
+
+        function watched(key) {
+            var entries = Lampa.Storage.get(watchedProfile(), {}) || {};
+            return !!entries[key];
+        }
+
+        function registerEpisodeRow(episode, item, update) {
+            var key = watchKey(episode);
+            if (!key) return;
+            item.attr('data-showoff-watch', key).data('showoff-watch-update', update);
+            update(watched(key));
+        }
+
+        function refreshWatched(event) {
+            if (event.name !== watchedProfile() && event.name !== 'account') return;
+            scroll.body().find('[data-showoff-watch]').each(function () {
+                var item = $(this);
+                item.data('showoff-watch-update')(watched(item.attr('data-showoff-watch')));
+            });
+        }
+
+        function episodeChoices(episode) {
+            if (!episode || !episode.group || !episode.season || !episode.number) return [];
+            var choices = {};
+            episode.group.entries.forEach(function (entry) {
+                if (entry.season !== episode.season || !entry.number) return;
+                var videos = choices[entry.number] || (choices[entry.number] = []);
+                if (videos.some(function (video) { return video.source.id === entry.source.id; })) return;
+                if (entry.source.id === episode.source.id && videos[0] && videos[0].source.id !== entry.source.id) {
+                    videos.unshift(entry);
+                } else videos.push(entry);
+            });
+            choices[episode.number] = [episode];
+            return Object.keys(choices).map(Number).sort(function (a, b) { return a - b; }).map(function (number) { return choices[number]; });
+        }
+
+        function episodeActions(source, video, episode) {
+            var key = watchKey(episode);
+            if (!key) return [];
+            var alreadyWatched = watched(key);
+            var actions = [{title: alreadyWatched ? 'Снять отметку о просмотре' : 'Отметить как просмотренное', run: function () {
+                setWatched({storage: watchedProfile(), key: key}, !alreadyWatched);
+            }}];
+            var choices = episodeChoices(episode);
+            var position = choices.findIndex(function (choice) { return choice[0] === episode; });
+            if (position < 0) return actions;
+            [choices[position - 1], choices[position + 1]].forEach(function (choice, direction) {
+                if (!choice) return;
+                var entry = choice[0];
+                actions.push({title: (direction ? 'Следующая серия · ' : 'Предыдущая серия · ') + entry.number, run: function () {
+                    if (!current() || playRequest) return;
+                    lastFocus = entry.item[0];
+                    refreshFocus();
+                    play(entry.source, entry.video, entry.item, null, entry);
+                }});
+            });
+            return actions;
+        }
+
+        function beginPlayback(item) {
             var details = item.find('.torrent-item__details');
             var previous = details.text();
+            var requests = [];
+            var playback = {
+                finish: function () {
+                    if (playRequest !== playback) return false;
+                    playRequest = null;
+                    if (playback.onFinish) playback.onFinish();
+                    requests.slice().forEach(function (xhr) { if (xhr.state() === 'pending') xhr.abort(); });
+                    if (!closed) details.text(previous);
+                    return true;
+                },
+                get: function (params, done, failed) {
+                    if (playRequest !== playback) return;
+                    var xhr = request('/play', params, function (data) {
+                        if (playRequest !== playback) return;
+                        if (httpUrl(data.url)) done(data);
+                        else failed(noStream);
+                    }, function (message) {
+                        if (playRequest === playback) failed(message);
+                    });
+                    if (playRequest === playback) requests.push(xhr);
+                    xhr.always(function () {
+                        var index = requests.indexOf(xhr);
+                        if (index >= 0) requests.splice(index, 1);
+                    });
+                }
+            };
+            playback.abort = playback.finish;
+            playRequest = playback;
             details.text('Открываем видео…');
-            playRequest = request('/play', {source: source.id, id: video.id}, function (data) {
-                if (!current() || Lampa.Controller.enabled().name !== 'content') return;
-                var first = {url: data.url, title: video.title};
-                if (data.hls_type) first.hls_type = data.hls_type;
-                var useAndroid = data.hls_type === 'native' && Lampa.Platform.is('android') &&
-                    window.AndroidJS && typeof window.AndroidJS.openPlayer === 'function' && Lampa.Player.runas;
-                if (useAndroid) Lampa.Player.runas('android');
-                try {
-                    Lampa.Player.play(first);
-                    Lampa.Player.playlist([first]);
-                } finally {
-                    if (useAndroid) Lampa.Player.runas('');
+            return playback;
+        }
+
+        function resolveEpisode(playback, choice, quality, done, failed) {
+            var index = 0;
+            function resolve() {
+                var entry = choice[index++];
+                var params = {source: entry.source.id, id: entry.video.id};
+                if (quality) params.quality = quality;
+                playback.get(params, function (data) { done(entry, data); }, function (message) {
+                    if (index < choice.length) resolve();
+                    else failed(message);
+                });
+            }
+            resolve();
+        }
+
+        function playerItem(entry, data) {
+            // Lampa substitutes playlist titles into HTML using String.replace.
+            var title = String(entry.label || entry.video.title || '').replace(/</g, '＜')
+                .replace(/\{(?=@?[\w-]+\})/g, '｛').replace(/\$(?=[$&'`])/g, '＄');
+            var playable = {url: data.url, title: title};
+            if (data.hls_type) playable.hls_type = data.hls_type;
+            if (entry.season && entry.number) {
+                playable.season = entry.season;
+                playable.episode = entry.number;
+            }
+            return playable;
+        }
+
+        function forceAndroid(data) {
+            return (data.hls_type === 'native' || data.native_player) && Lampa.Platform.is('android') &&
+                window.AndroidJS && typeof window.AndroidJS.openPlayer === 'function' && Lampa.Player.runas;
+        }
+
+        function launchPlayer(first, playlist, android, force) {
+            if (playlist.length > 1) first.playlist = playlist;
+            if (force) Lampa.Player.runas('android');
+            try {
+                Lampa.Player.play(first);
+                if (!android) Lampa.Player.playlist(playlist);
+            } finally {
+                if (force) Lampa.Player.runas('');
+            }
+        }
+
+        function watchNative(entries, profile) {
+            nativeWatch = {entries: {}, single: entries.length === 1};
+            if (!Lampa.Timeline || !Lampa.Timeline.view || !Lampa.Utils || !Lampa.Utils.hash) return;
+            entries.forEach(function (entry) {
+                var key = watchKey(entry.episode);
+                if (!key) return;
+                var hash = Lampa.Utils.hash('showoff:' + profile + ':' + key);
+                nativeWatch.entries[hash] = {storage: profile, key: key};
+                entry.playable.timeline = Lampa.Timeline.view(hash);
+            });
+        }
+
+        function prepareNative(playback, episode, first, choices, profile, launch) {
+            var position = choices.findIndex(function (choice) { return choice[0] === episode; });
+            var entries = [null, {episode: episode, playable: first}, null];
+            var neighbours = position >= 0 && Lampa.Storage.field('playlist_next') ?
+                [choices[position - 1], null, choices[position + 1]] : [];
+            var remaining = neighbours.filter(Boolean).length;
+            var timer;
+
+            function ready() {
+                if (!playback.finish() || !current() || Lampa.Controller.enabled().name !== 'content') return;
+                var readyEntries = entries.filter(function (entry) {
+                    return entry && (entry.episode === episode || entry.playable.url !== first.url);
+                });
+                watchNative(readyEntries, profile);
+                // Keep the Android launch object outside its own playlist.
+                launch($.extend({}, first), readyEntries.map(function (entry) { return entry.playable; }));
+            }
+
+            if (!remaining) return ready();
+            timer = setTimeout(ready, 3500);
+            playback.onFinish = function () { clearTimeout(timer); };
+            neighbours.forEach(function (choice, index) {
+                if (!choice) return;
+                function finish() { if (!--remaining) ready(); }
+                resolveEpisode(playback, choice, null, function (entry, data) {
+                    entries[index] = {episode: entry, playable: playerItem(entry, data)};
+                    finish();
+                }, finish);
+            });
+        }
+
+        function webPlaylist(episode, first, choices, profile) {
+            var last, reloadLast;
+            return choices.map(function (choice) {
+                var entry = choice[0];
+                var playable = playerItem(entry, {});
+
+                function reload() {
+                    playable.url = resolve;
+                    delete playable.hls_type;
+                    delete playable.launch_player;
+                    delete playable.timeline;
+                }
+
+                function resolve(switchItem) {
+                    if (closed || playRequest) return;
+                    var playback = beginPlayback(entry.item);
+                    var events = Lampa.Player.listener;
+                    playback.onFinish = function () { events.remove('destroy', playback.abort); };
+                    events.follow('destroy', playback.abort);
+                    resolveEpisode(playback, choice, null, function (next, data) {
+                        playback.finish();
+                        if (closed || !Lampa.Player.opened()) return;
+                        if (last !== playable) reloadLast();
+                        last = playable;
+                        reloadLast = reload;
+                        $.extend(playable, playerItem(next, data));
+                        if (forceAndroid(data)) {
+                            playable.launch_player = 'android';
+                            watchNative([{episode: next, playable: playable}], profile);
+                        }
+                        switchItem();
+                    }, function (message) {
+                        playback.finish();
+                        if (closed || !Lampa.Player.opened()) return;
+                        // Lampa releases the pending playlist selection when the player closes.
+                        Lampa.Player.close();
+                        Lampa.Noty.show(message);
+                    });
+                }
+
+                playable.showoffWatch = {storage: profile, key: watchKey(entry)};
+                if (entry === episode) {
+                    $.extend(playable, first);
+                    last = playable;
+                    reloadLast = reload;
+                } else reload();
+                return playable;
+            });
+        }
+
+        function play(source, video, item, quality, episode) {
+            if (playRequest || !current()) return;
+            var playback = beginPlayback(item);
+            var entry = episode || {source: source, video: video};
+            var profile = watchedProfile();
+            resolveEpisode(playback, [entry], quality, function (resolved, data) {
+                if (!current() || Lampa.Controller.enabled().name !== 'content') return playback.finish();
+                var first = playerItem(resolved, data);
+                var choices = episodeChoices(episode);
+                var force = forceAndroid(data);
+                var android = force || (Lampa.Platform.is('android') && Lampa.Storage.field('player') === 'android');
+                observePlayback();
+                if (android) {
+                    prepareNative(playback, episode, first, choices, profile, function (player, playlist) {
+                        launchPlayer(player, playlist, true, force);
+                    });
+                } else {
+                    playback.finish();
+                    var key = watchKey(episode);
+                    if (key) first.showoffWatch = {storage: profile, key: key};
+                    var playlist = choices.length > 1 && Lampa.Player.listener && Lampa.Player.opened && Lampa.Player.close ?
+                        webPlaylist(episode, first, choices, profile) : [first];
+                    launchPlayer(first, playlist, false, false);
                 }
             }, function (message) {
+                playback.finish();
                 if (current()) Lampa.Noty.show(message);
-            });
-            playRequest.always(function () {
-                playRequest = null;
-                if (!closed) details.text(previous);
             });
         }
 
@@ -410,6 +822,7 @@
         }
 
         function cancelSeriesRequests() {
+            cancelQuality();
             if (playRequest) playRequest.abort();
             seriesGeneration++;
             var requests = seriesRequests;
@@ -417,12 +830,103 @@
             requests.forEach(function (xhr) { xhr.abort(); });
         }
 
-        function videoRow(source, video) {
+        function cancelQuality() {
+            if (qualityRequest) qualityRequest.abort();
+            qualityRequest = null;
+        }
+
+        function showChoices(title, choices) {
+            Lampa.Select.show({
+                title: title,
+                items: choices,
+                onSelect: function (choice) {
+                    if (current()) {
+                        Lampa.Controller.toggle('content');
+                        choice.run();
+                    }
+                },
+                onBack: function () { if (current()) Lampa.Controller.toggle('content'); }
+            });
+        }
+
+        function chooseQuality(episode, options) {
+            cancelQuality();
+            var origin = lastFocus;
+            options.addClass('showoff-loading').attr('aria-busy', 'true');
+            function stillHere() {
+                return current() && Lampa.Controller.enabled().name === 'content' && lastFocus === origin &&
+                    $.contains(scroll.render()[0], episode.item[0]);
+            }
+            function choice(height) {
+                return {title: height ? height + 'p' : 'Авто', run: function () {
+                    play(episode.source, episode.video, episode.item, height ? String(height) : 'auto', episode);
+                }};
+            }
+            var xhr = request('/qualities', {source: episode.source.id, id: episode.video.id}, function (data) {
+                if (!stillHere()) return;
+                var heights = (data.qualities || []).map(Number).filter(function (height, i, all) {
+                    return height > 0 && height === Math.floor(height) && isFinite(height) && all.indexOf(height) === i;
+                }).sort(function (a, b) { return b - a; });
+                showChoices('Качество видео', [choice(0)].concat(heights.map(choice)));
+            }, function (message) { if (stillHere()) Lampa.Noty.show(message); });
+            qualityRequest = xhr;
+            xhr.always(function () {
+                if (qualityRequest === xhr) qualityRequest = null;
+                options.removeClass('showoff-loading').removeAttr('aria-busy');
+            });
+        }
+
+        function videoRow(source, video, group) {
+            if (!document.getElementById('showoff-list-style')) {
+                $('<style id="showoff-list-style"></style>').text(
+                    '.showoff-line{display:flex;align-items:stretch;margin-bottom:.85em}' +
+                    '.showoff-line>.showoff-video{display:flex;align-items:center;min-width:0;flex:1;padding:.8em}' +
+                    '.showoff-copy{flex:1;min-width:0}.showoff-copy .torrent-item__title{word-break:normal;overflow-wrap:break-word}' +
+                    '.showoff-copy .torrent-item__details,.showoff-original{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+                    '.showoff-copy .torrent-item__details,.showoff-original{color:inherit;opacity:.76}' +
+                    '.showoff-original{font-size:.92em;margin-top:.25em}.showoff-watched{font-weight:600;margin-top:.25em}' +
+                    '.showoff-thumb{width:7.2em;height:4.05em;object-fit:cover;flex:none;border-radius:.2em;margin-right:1em}' +
+                    '.showoff-line>.showoff-options{margin:0 0 0 .85em;padding:.6em;display:flex;align-items:center;justify-content:center;min-width:3.3em}' +
+                    '.showoff-options svg{width:1.55em;height:1.3em}.showoff-loading svg{display:none}.showoff-loading:before{content:"…"}' +
+                    '@media(max-width:600px){.showoff-thumb{width:4.8em;height:2.7em;margin-right:.65em}}'
+                ).appendTo(document.head);
+            }
             var info = [source.name];
             if (video.author) info.push(video.author);
             if (video.duration > 0) info.push(duration(video.duration));
-            var item = row(video.title, info.join(' · '), function () { play(source, video, item); });
-            return item;
+            var numbers = videoNumbers(video);
+            var label = series ? episodeLabel(video, object.seriesTitle, numbers) : video.title;
+            var item = row(label, info.join(' · '), function () {
+                cancelQuality();
+                play(source, video, item, 'auto', episode);
+            }).addClass('showoff-video');
+            var episode = {source: source, video: video, season: numbers.season, number: numbers.end ? null : numbers.episode,
+                group: group || null, item: item, label: label};
+            if (group && episode.season && episode.number) group.entries.push(episode);
+            var copy = $('<div class="showoff-copy"></div>').append(item.children()).appendTo(item);
+            if (label !== video.title) $('<div class="showoff-original"></div>').text(video.title).insertAfter(copy.children().first());
+            if (/^https:\/\//i.test(video.thumbnail || '')) {
+                $(document.createElement('img')).attr({class: 'showoff-thumb', loading: 'lazy', decoding: 'async', alt: ''})
+                    .one('error', function () { $(this).remove(); }).attr('src', video.thumbnail).prependTo(item);
+            }
+            if (series) {
+                var watched = $('<div class="showoff-watched">Просмотрено</div>').appendTo(copy);
+                registerEpisodeRow(episode, item, function (seen) { watched.toggle(seen); });
+            }
+            var options = $('<div class="torrent-item selector showoff-options" role="button">' +
+                '<svg aria-hidden="true"><use xlink:href="#sprite-dots"></use></svg></div>');
+            var actionLabel = series ? 'Качество и действия с серией' : 'Выбрать качество';
+            options.attr('aria-label', actionLabel).attr('title', actionLabel);
+            var line = $('<div class="showoff-line"></div>').append(item, options);
+            function actions() {
+                cancelQuality();
+                var choices = series ? episodeActions(source, video, episode) : [];
+                if (!choices.length) return chooseQuality(episode, options);
+                showChoices(label, [{title: 'Качество видео', run: function () { chooseQuality(episode, options); }}].concat(choices));
+            }
+            item.on('hover:long', actions);
+            options.on('hover:focus', function () { lastFocus = this; scroll.update(line, true); }).on('hover:enter', actions);
+            return line;
         }
 
         function seriesSearch(source, query, callback) {
@@ -518,6 +1022,7 @@
 
         function openSeason(n) {
             cancelSeriesRequests();
+            var group = {entries: []};
             seriesView = 'season';
             chooserFocus = n;
             scroll.body().empty();
@@ -526,6 +1031,7 @@
                 var section = $('<div></div>');
                 scroll.append(section);
                 function load() {
+                    group.entries = group.entries.filter(function (entry) { return entry.source.id !== source.id; });
                     section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · Сезон ' + n + ' · Поиск…'));
                     var query = object.seriesTitle + ' ' + n + ' сезон';
                     if (object.season === n && object.episode > 0) query += ' ' + object.episode + ' серия';
@@ -558,7 +1064,7 @@
                                 unknownHead = true;
                                 section.append($('<div class="settings-param-title"></div>').text('Без указанного сезона'));
                             }
-                            section.append(videoRow(source, video));
+                            section.append(videoRow(source, video, group));
                         });
                         if (!merged.length && !error) section.append(row('Ничего не найдено', 'Повторить поиск', load));
                         refreshFocus();
@@ -570,6 +1076,8 @@
         }
 
         this.create = function () {
+            scroll.body().addClass('explorer-list');
+            if (series && Lampa.Storage.listener) Lampa.Storage.listener.follow('change', refreshWatched);
             explorer.appendFiles(scroll.render());
             scroll.minus(explorer.render().find('.explorer__files-head'));
             if (series) {
@@ -591,7 +1099,13 @@
                     else Lampa.Controller.toggle('head');
                 },
                 down: function () { Navigator.move('down'); },
-                left: function () { Lampa.Controller.toggle('menu'); },
+                right: function () {
+                    if ($(lastFocus).hasClass('showoff-video')) Navigator.move('right');
+                },
+                left: function () {
+                    if ($(lastFocus).hasClass('showoff-options')) Navigator.move('left');
+                    else Lampa.Controller.toggle('menu');
+                },
                 back: function () {
                     if (series && seriesView !== 'seasons') {
                         cancelSeriesRequests();
@@ -608,11 +1122,13 @@
         };
 
         this.pause = this.stop = function () {
+            cancelQuality();
             if (playRequest) playRequest.abort();
         };
         this.render = function (js) { return explorer.render(js); };
         this.destroy = function () {
             closed = true;
+            if (series && Lampa.Storage.listener) Lampa.Storage.listener.remove('change', refreshWatched);
             cancelSeriesRequests();
             pending.slice().forEach(function (xhr) { xhr.abort(); });
             scroll.destroy();
@@ -629,7 +1145,7 @@
             if (event.type !== 'complite' || !event.data || !event.data.movie) return;
             var movie = event.data.movie;
             var root = event.object.activity.render();
-            if (root.find('.view--showoff').length) return;
+            if (root.find('.view--showoff, .showoff--main').length) return;
             var button = $('<div class="full-start__button selector view--showoff">' +
                 '<svg><use xlink:href="#sprite-play"></use></svg><span>RUTUBE / VK Видео</span></div>');
             button.on('hover:enter', function (_, context) {
@@ -646,9 +1162,21 @@
                 Lampa.Activity.push({component: 'showoff', url: '', movie: movie, search: title, title: title,
                     series: isSeries, seriesTitle: seriesTitle, season: season, episode: episode});
             });
-            var torrent = root.find('.view--torrent').first();
-            if (torrent.length) torrent.after(button);
-            else root.find('.buttons--container, .full-start-new__buttons, .full-start__buttons').last().append(button);
+            var sourcesPanel = root.find('.buttons--container').first();
+            var mainPanel = root.find('.full-start-new__buttons, .full-start__buttons').first();
+            if (sourcesPanel.length) {
+                var torrent = sourcesPanel.find('.view--torrent').first();
+                if (torrent.length) torrent.after(button);
+                else sourcesPanel.append(button);
+            }
+            if (mainPanel.length) {
+                var mainButton = $('<div class="full-start__button selector showoff--main">' +
+                    '<svg><use xlink:href="#sprite-play"></use></svg><span>RUTUBE / VK Видео</span></div>');
+                mainButton.on('hover:enter', function () { button.trigger('hover:enter'); });
+                mainPanel.prepend(mainButton);
+            } else if (!sourcesPanel.length) {
+                root.append(button);
+            }
         });
     }
 

@@ -1,0 +1,41 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync(require('node:path').join(__dirname, 'showoff.js'), 'utf8');
+const start = source.indexOf('    function episodeParts(video) {');
+const end = source.indexOf('    var watchedStorage', start);
+assert.ok(start >= 0 && end > start, 'episode helpers are present');
+const helpers = vm.runInNewContext(source.slice(start, end) + '\n({videoNumbers, episodeLabel})');
+function numbers(video) { return JSON.parse(JSON.stringify(helpers.videoNumbers(video))); }
+function check(title, expected, label, seriesTitle = 'Шоу') {
+    const video = {title};
+    const parsed = numbers(video);
+    assert.deepEqual(parsed, expected, title);
+    if (label !== undefined) assert.equal(helpers.episodeLabel(video, seriesTitle, parsed), label, title);
+}
+check('Шоу сезон 2 серия 1', {season:2,episode:1,end:null}, 'Серия 1');
+check('Шоу 2 сезон 3 серия — Первый день 1080p', {season:2,episode:3,end:null}, 'Серия 3 · Первый день');
+check('Шоу серия 10 сезон 2 — Финал', {season:2,episode:10,end:null}, 'Серия 10 · Финал');
+check('Шоу Season 2 Episode 3: First day', {season:2,episode:3,end:null}, 'Серия 3 · First day');
+check('Шоу Episode 3 Season 2: First day', {season:2,episode:3,end:null}, 'Серия 3 · First day');
+check('Шоу S01E02 — Начало', {season:1,episode:2,end:null}, 'Серия 2 · Начало');
+check('Шоу S01.E02 1080p', {season:1,episode:2,end:null}, 'Серия 2');
+check('Шоу 2x04 — Переход', {season:2,episode:4,end:null}, 'Серия 4 · Переход');
+check('Шоу S01E03-E05', {season:1,episode:3,end:5}, 'Серии 3–5');
+check('Шоу 2x03-05', {season:2,episode:3,end:5}, 'Серии 3–5');
+check('Шоу сезон 2 серии 3–5', {season:2,episode:3,end:5}, 'Серии 3–5');
+check('Шоу 2 сезон 3-5 серии', {season:2,episode:3,end:5}, 'Серии 3–5');
+check('Шоу 2 сезон 7 серия — 1080p', {season:2,episode:7,end:null}, 'Серия 7');
+check('Шоу трейлер 1080p', {season:null,episode:null,end:null}, 'Шоу трейлер 1080p');
+check('Кухня | Сезон 2 | Серия 1 | Завтрак', {season:2,episode:1,end:null}, 'Серия 1 · Завтрак', 'Кухня');
+check('Кухня. Серия 3 — 1080p', {season:null,episode:3,end:null}, 'Серия 3', 'Кухня');
+check('Кухня — Завтрак (2 сезон, 1 серия)', {season:2,episode:1,end:null}, 'Серия 1 · Завтрак', 'Кухня');
+check('Шоу S02E03 — 1080p', {season:2,episode:3,end:null}, 'Серия 3');
+check('Шоу 2x03 — 720p', {season:2,episode:3,end:null}, 'Серия 3');
+check('Шоу S02E03 (1080p)', {season:2,episode:3,end:null}, 'Серия 3');
+check('Шоумен S02E03', {season:2,episode:3,end:null}, 'Серия 3 · Шоумен');
+assert.equal(helpers.episodeLabel({title:'Шоу S02E03 Другое',episodeTitle:'Первый день'}, 'Шоу'), 'Серия 3 · Первый день');
+assert.deepEqual(numbers({title:'Шоу',season:2,episode:3,episodeEnd:5}), {season:2,episode:3,end:5});
+assert.deepEqual(numbers({title:'Шоу S02E03-E05',season:2,episode:4}), {season:2,episode:4,end:null});
+console.log('Episode title tests passed');
