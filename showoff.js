@@ -7,6 +7,9 @@
     var sources = [{id: 'rutube', name: 'RUTUBE'}, {id: 'vk', name: 'VK Видео'}];
 
     var tokenKey = 'showoff_device_vk_token';
+    var guestSession;
+    var guestClient = '52461373';
+    var guestVersion = '?v=5.282&client_id=' + guestClient;
     var apiSetting = 'showoff_server_url';
     var noStream = 'Источник не выдал HLS или MP4. Выберите другой ролик.';
 
@@ -26,7 +29,7 @@
         });
         Lampa.SettingsApi.addParam({
             component: name, param: {name: 'showoff_vk_input', type: 'button'},
-            field: {name: 'Токен VK Видео', description: 'Для прямого режима. Очистите поле, чтобы удалить токен с устройства.'},
+            field: {name: 'Личный токен VK Видео (по желанию)', description: 'Пустое поле включает гостевой просмотр общедоступных видео.'},
             onChange: function () {
                 Lampa.Input.edit({title: 'Токен VK Видео', value: localStorage.getItem(tokenKey) || '',
                     password: true, nosave: true, nomic: true}, function (value) {
@@ -41,9 +44,9 @@
         return typeof value === 'string' && /^https?:\/\/[^/@\s]+\/\S*$/i.test(value);
     }
 
-    function vkStream(files) {
+    function vkStream(files, mp4Only) {
         if (!files || typeof files !== 'object') return;
-        var candidates = ['hls', 'hls_url', 'hls_ondemand'];
+        var candidates = mp4Only ? [] : ['hls_fmp4', 'hls', 'hls_url', 'hls_ondemand'];
         [2160, 1440, 1080, 720, 480, 360, 240, 144].forEach(function (height) {
             candidates.push('mp4_' + height, 'url' + height, 'cache' + height);
         });
@@ -74,12 +77,12 @@
             d.reject({responseJSON: {error: message, retryable: retryable !== false}});
         }
 
-        function get(url, form, callback, type) {
-            network.timeout(20000);
+        function get(url, form, callback, type, onError) {
+            network.timeout(onError ? 6000 : 20000);
             network['native'](url, function (data) {
                 try { callback(data); }
                 catch (_) { fail('Не удалось прочитать ответ источника.'); }
-            }, function () {
+            }, onError || function () {
                 fail('Нет доступа к источнику. В браузере укажите адрес сервера в настройках Showoff.');
             }, form || false, {dataType: type || 'json'});
         }
@@ -104,6 +107,81 @@
             else fail(noStream);
         }
 
+        function guestStream(files) {
+            var playlists = [files.hls_fmp4, files.hls, files.hls_url, files.hls_ondemand].filter(function (url, i, all) {
+                return httpUrl(url) && all.indexOf(url) === i;
+            });
+            function next() {
+                var url = playlists.shift();
+                if (!url) return stream(vkStream(files, true));
+                get(url, null, function (text) {
+                    if (/^\s*#EXTM3U/.test(text)) d.resolve({url: url, hls_type: 'native'});
+                    else next();
+                }, 'text', next);
+            }
+            next();
+        }
+
+        function openVkVideo(items, guest) {
+            var video = items[0] || {};
+            if (!available(video) || video.owner_id + '_' + video.id !== params.id) return fail(noStream);
+            var url = vkStream(video.files || {});
+            if (url) return guest ? guestStream(video.files) : stream(url);
+            if (!/^https:\/\/(?:vk\.com|vk\.ru|vkvideo\.ru)\/video_ext\.php\?/.test(video.player)) return fail(noStream);
+            get(video.player, null, function (html) {
+                var blocks = /\bplayerParams\s*=\s*(\{[\s\S]+?\})\s*;/g;
+                var match;
+                while ((match = blocks.exec(html))) {
+                    var entries;
+                    try { entries = JSON.parse(match[1]).params; }
+                    catch (_) { continue; }
+                    if (!Array.isArray(entries)) continue;
+                    for (var i = 0; i < entries.length; i++) {
+                        url = vkStream(entries[i]);
+                        if (url) return stream(url);
+                    }
+                }
+                fail(noStream);
+            }, 'text');
+        }
+
+        function guestRequest(renewed) {
+            function load(session) {
+                var method = searching ? 'https://api.vkvideo.ru/method/catalog.getVideoSearchWeb2' :
+                    'https://api.vk.com/method/video.getByIds';
+                var form = searching ? {q: params.q, count: 20, content_type: 'video'} :
+                    {videos: params.id, video_fields: 'files'};
+                form.access_token = session.access_token;
+                get(method + guestVersion, form, function (payload) {
+                    if (payload.error) {
+                        var code = Number(payload.error.error_code);
+                        if (code === 5 && !renewed) {
+                            if (guestSession === session) guestSession = null;
+                            return guestRequest(true);
+                        }
+                        if (code === 6) return fail('Слишком много запросов к VK. Попробуйте позже.');
+                        return fail('VK Видео вернул ошибку ' + code + ' при гостевом запросе.');
+                    }
+                    if (searching) {
+                        var videos = payload.response.catalog_videos;
+                        if (videos === undefined && payload.response.catalog) return results([]);
+                        if (!Array.isArray(videos)) return fail('VK вернул неверный список роликов.');
+                        results(videos.map(function (item) { return item && item.video; }));
+                    } else openVkVideo(payload.response.items, true);
+                });
+            }
+
+            if (guestSession && guestSession.expired_at > Date.now() / 1000 + 30) return load(guestSession);
+            get('https://login.vk.com/?act=get_anonym_token', {client_id: guestClient}, function (reply) {
+                var session = reply.data;
+                if (reply.type !== 'okay' || !session || !session.access_token) {
+                    return fail('VK Видео не открыл гостевую сессию.');
+                }
+                guestSession = session;
+                load(session);
+            });
+        }
+
         if (rutube && searching) {
             get('https://rutube.ru/api/search/video/?perpage=20&query=' + encodeURIComponent(params.q),
                 null, function (data) { results(data.results); });
@@ -122,38 +200,17 @@
                 });
         } else {
             var token = localStorage.getItem(tokenKey);
-            if (!token) {
-                fail('Введите пользовательский токен в Настройки → Showoff → Токен VK Видео.', false);
-                return xhr;
+            if (!token) guestRequest(false);
+            else {
+                var form = searching ? {q: params.q, count: 20, sort: 2, adult: 0} : {videos: params.id};
+                form.access_token = token;
+                form.v = '5.199';
+                get('https://api.vk.com/method/video.' + (searching ? 'search' : 'get'), form, function (data) {
+                    if (data.error) return fail('Ошибка VK API (' + Number(data.error.error_code) + '). Проверьте личный токен или очистите его для гостевого режима.');
+                    if (searching) results(data.response.items);
+                    else openVkVideo(data.response.items);
+                });
             }
-            var form = searching ? {q: params.q, count: 20, sort: 2, adult: 0} : {videos: params.id};
-            form.access_token = token;
-            form.v = '5.199';
-            get('https://api.vk.com/method/video.' + (searching ? 'search' : 'get'), form, function (data) {
-                if (data.error) return fail('Ошибка VK API (' + Number(data.error.error_code) + '). Проверьте доступ токена к видео.');
-                var items = data.response.items;
-                if (searching) return results(items);
-                var video = items[0] || {};
-                if (!available(video) || video.owner_id + '_' + video.id !== params.id) return fail(noStream);
-                var url = vkStream(video.files || {});
-                if (url) return stream(url);
-                if (!/^https:\/\/(?:vk\.com|vk\.ru|vkvideo\.ru)\/video_ext\.php\?/.test(video.player)) return fail(noStream);
-                get(video.player, null, function (html) {
-                    var blocks = /\bplayerParams\s*=\s*(\{[\s\S]+?\})\s*;/g;
-                    var match;
-                    while ((match = blocks.exec(html))) {
-                        var entries;
-                        try { entries = JSON.parse(match[1]).params; }
-                        catch (_) { continue; }
-                        if (!Array.isArray(entries)) continue;
-                        for (var i = 0; i < entries.length; i++) {
-                            url = vkStream(entries[i]);
-                            if (url) return stream(url);
-                        }
-                    }
-                    fail(noStream);
-                }, 'text');
-            });
         }
         return xhr;
     }
@@ -232,6 +289,7 @@
             playRequest = request('/play', {source: source.id, id: video.id}, function (data) {
                 if (!current() || Lampa.Controller.enabled().name !== 'content') return;
                 var first = {url: data.url, title: video.title};
+                if (data.hls_type) first.hls_type = data.hls_type;
                 Lampa.Player.play(first);
                 Lampa.Player.playlist([first]);
             }, function (message) {

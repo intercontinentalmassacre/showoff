@@ -2,6 +2,8 @@
 import json
 import os
 import re
+import time
+from threading import Lock
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -19,6 +21,10 @@ LIMIT = 20
 RUTUBE_ID = re.compile(r"[0-9a-f]{32}")
 VK_ID = re.compile(r"-?[1-9][0-9]*_[1-9][0-9]*")
 VK_EMBED_HOSTS = {"vk.com", "vk.ru", "vkvideo.ru"}
+VK_GUEST_CLIENT_ID = "52461373"
+VK_GUEST_QUERY = urlencode({"v": "5.282", "client_id": VK_GUEST_CLIENT_ID})
+VK_GUEST_LOCK = Lock()
+vk_guest_session = None
 
 
 def is_vk_embed(url):
@@ -59,32 +65,82 @@ def fetch_json(url, form=None):
     return payload
 
 
+def vk_guest_token(rejected=None):
+    global vk_guest_session
+    with VK_GUEST_LOCK:
+        if vk_guest_session is not None:
+            token, expires_at = vk_guest_session
+            if token != rejected and expires_at > time.time() + 60:
+                return token
+        vk_guest_session = None
+        payload = fetch_json("https://login.vk.com/?act=get_anonym_token", {"client_id": VK_GUEST_CLIENT_ID})
+        session = payload.get("data") or payload.get("response")
+        if not isinstance(session, dict):
+            raise VideoError("VK не открыл гостевую сессию.")
+        token = session.get("access_token")
+        if not isinstance(token, str) or not token:
+            raise VideoError("VK не открыл гостевую сессию.")
+        expires_at = session.get("expired_at")
+        if isinstance(expires_at, (int, float)):
+            vk_guest_session = token, expires_at
+        return token
+
+
+def vk_guest_call(url, params):
+    token = vk_guest_token()
+    payload = fetch_json(url, dict(params, access_token=token))
+    error = payload.get("error")
+    if isinstance(error, dict) and error.get("error_code") == 5:
+        token = vk_guest_token(rejected=token)
+        payload = fetch_json(url, dict(params, access_token=token))
+    return payload
+
+
 def vk(method, **params):
     token = os.environ.get("VK_ACCESS_TOKEN", "").strip()
-    if not token:
-        raise ConfigurationError("Для VK Видео нужен пользовательский VK_ACCESS_TOKEN на сервере.")
-    payload = fetch_json("https://api.vk.com/method/video." + method,
-                         dict(params, access_token=token, v="5.199"))
+    field = "items"
+    if token:
+        payload = fetch_json("https://api.vk.com/method/video." + method,
+                             dict(params, access_token=token, v="5.199"))
+    elif method == "search":
+        url = "https://api.vkvideo.ru/method/catalog.getVideoSearchWeb2?" + VK_GUEST_QUERY
+        payload = vk_guest_call(url, {"q": params["q"], "count": params["count"], "content_type": "video"})
+        field = "catalog_videos"
+    else:
+        url = "https://api.vk.com/method/video.getByIds?" + VK_GUEST_QUERY
+        payload = vk_guest_call(url, {"videos": params["videos"], "video_fields": "files"})
+
     error = payload.get("error")
     if isinstance(error, dict):
         code = error.get("error_code")
         if code in (5, 27, 28):
-            raise ConfigurationError("Укажите действующий пользовательский токен VK.")
+            if token:
+                raise ConfigurationError("Укажите действующий пользовательский токен VK.")
+            raise VideoError("VK отклонил гостевую сессию.")
         if code in (14, 17):
             raise ConfigurationError("VK требует подтвердить вход или пройти проверку в своём сервисе.")
         if code == 6:
             raise VideoError("Слишком много запросов к VK. Повторите позже.")
         if code in (7, 15, 30, 203, 204):
-            if method == "search":
+            if method == "search" and token:
                 raise ConfigurationError("Токен VK не имеет доступа к поиску видео.")
+            if method == "search":
+                raise VideoError("VK ограничил гостевой поиск.")
             raise VideoError("VK ограничил доступ к этому видео.")
         if isinstance(code, int):
             raise VideoError("VK вернул ошибку %d." % code)
         raise VideoError("VK вернул ответ с неизвестной ошибкой.")
     response = payload.get("response")
-    if not isinstance(response, dict) or not isinstance(response.get("items"), list):
+    if not isinstance(response, dict):
         raise VideoError("VK вернул неверный список роликов.")
-    return response["items"]
+    if field == "catalog_videos" and field not in response and isinstance(response.get("catalog"), dict):
+        return []
+    items = response.get(field)
+    if not isinstance(items, list):
+        raise VideoError("VK вернул неверный список роликов.")
+    if field == "catalog_videos":
+        return [entry.get("video") for entry in items if isinstance(entry, dict)]
+    return items
 
 
 def rutube_available(video):
@@ -145,7 +201,7 @@ def web_url(value):
 def vk_stream(files):
     if not isinstance(files, dict):
         return None
-    for key in ("hls", "hls_url", "hls_ondemand"):
+    for key in ("hls_fmp4", "hls", "hls_url", "hls_ondemand"):
         if web_url(files.get(key)):
             return files[key], "m3u8"
     for height in (2160, 1440, 1080, 720, 480, 360, 240, 144):
