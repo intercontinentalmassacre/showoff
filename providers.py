@@ -3,7 +3,7 @@ import json
 import os
 import re
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 class VideoError(Exception):
@@ -18,29 +18,83 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; Lampa Showoff/1.0)"}
 LIMIT = 20
 RUTUBE_ID = re.compile(r"[0-9a-f]{32}")
 VK_ID = re.compile(r"-?[1-9][0-9]*_[1-9][0-9]*")
+VK_EMBED_HOSTS = {"vk.com", "vk.ru", "vkvideo.ru"}
+
+
+def is_vk_embed(url):
+    return (url.scheme == "https" and url.hostname in VK_EMBED_HOSTS
+            and url.username is None and url.port in (None, 443) and url.path == "/video_ext.php")
+
+
+class ProviderRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        source = urlsplit(req.full_url)
+        target = urlsplit(newurl)
+        same_origin = (target.scheme, target.netloc) == (source.scheme, source.netloc)
+        vk_embed_redirect = req.get_method() == "GET" and is_vk_embed(source) and is_vk_embed(target)
+        if not (same_origin or vk_embed_redirect):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+PROVIDER_OPENER = build_opener(ProviderRedirectHandler())
 
 
 def fetch(url, form=None):
     data = urlencode(form).encode() if form is not None else None
-    with urlopen(Request(url, data=data, headers=HEADERS), timeout=12) as response:
+    with PROVIDER_OPENER.open(Request(url, data=data, headers=HEADERS), timeout=12) as response:
         body = response.read(6 * 1024 * 1024 + 1)
         if len(body) > 6 * 1024 * 1024:
             raise VideoError("Слишком большой ответ источника.")
         return body
 
 
+def fetch_json(url, form=None):
+    try:
+        payload = json.loads(fetch(url) if form is None else fetch(url, form))
+    except ValueError as error:
+        raise VideoError("Источник вернул неверный JSON.") from error
+    if not isinstance(payload, dict):
+        raise VideoError("Источник вернул неверный JSON.")
+    return payload
+
+
 def vk(method, **params):
     token = os.environ.get("VK_ACCESS_TOKEN", "").strip()
     if not token:
-        raise ConfigurationError("Для поиска нужен VK_ACCESS_TOKEN на сервере.")
-    payload = json.loads(fetch("https://api.vk.com/method/video." + method,
-                               dict(params, access_token=token, v="5.199")))
-    if "error" in payload:
-        code = payload["error"].get("error_code")
-        errors = {5: "Токен VK недействителен.", 6: "Слишком много запросов. Повторите позже.",
-                  7: "У токена VK нет доступа к видео.", 15: "VK запретил доступ для этого токена."}
-        raise VideoError(errors.get(code, "VK вернул ошибку %s." % code))
-    return payload["response"]["items"]
+        raise ConfigurationError("Для VK Видео нужен пользовательский VK_ACCESS_TOKEN на сервере.")
+    payload = fetch_json("https://api.vk.com/method/video." + method,
+                         dict(params, access_token=token, v="5.199"))
+    error = payload.get("error")
+    if isinstance(error, dict):
+        code = error.get("error_code")
+        if code in (5, 27, 28):
+            raise ConfigurationError("Укажите действующий пользовательский токен VK.")
+        if code in (14, 17):
+            raise ConfigurationError("VK требует подтвердить вход или пройти проверку в своём сервисе.")
+        if code == 6:
+            raise VideoError("Слишком много запросов к VK. Повторите позже.")
+        if code in (7, 15, 30, 203, 204):
+            if method == "search":
+                raise ConfigurationError("Токен VK не имеет доступа к поиску видео.")
+            raise VideoError("VK ограничил доступ к этому видео.")
+        if isinstance(code, int):
+            raise VideoError("VK вернул ошибку %d." % code)
+        raise VideoError("VK вернул ответ с неизвестной ошибкой.")
+    response = payload.get("response")
+    if not isinstance(response, dict) or not isinstance(response.get("items"), list):
+        raise VideoError("VK вернул неверный список роликов.")
+    return response["items"]
+
+
+def rutube_available(video):
+    return not any(video.get(key) for key in
+                   ("is_paid", "is_deleted", "is_hidden", "is_locked", "is_audio"))
+
+
+def vk_available(video):
+    flags = ("is_private", "is_deleted", "content_restricted", "processing", "converting", "upcoming")
+    return video.get("can_view") not in (0, "0") and not any(video.get(key) for key in flags)
 
 
 def search(source, query):
@@ -48,23 +102,28 @@ def search(source, query):
     seen = set()
     if source == "rutube":
         params = urlencode({"query": query, "perpage": LIMIT})
-        videos = json.loads(fetch("https://rutube.ru/api/search/video/?" + params))["results"]
+        videos = fetch_json("https://rutube.ru/api/search/video/?" + params).get("results")
     else:
         videos = vk("search", q=query, sort=2, count=LIMIT, adult=0)
+    if not isinstance(videos, list):
+        raise VideoError("Источник вернул неверный список роликов.")
     for video in videos:
+        if not isinstance(video, dict):
+            continue
         if source == "rutube":
             video_id = str(video.get("id", ""))
-            if not RUTUBE_ID.fullmatch(video_id) or any(video.get(key) for key in
-                    ("is_paid", "is_deleted", "is_hidden", "is_locked", "is_audio")):
+            if not RUTUBE_ID.fullmatch(video_id) or not rutube_available(video):
                 continue
-            author = (video.get("author") or {}).get("name", "")
+            channel = video.get("author")
+            author = channel.get("name") if isinstance(channel, dict) else ""
         else:
             video_id = "%s_%s" % (video.get("owner_id"), video.get("id"))
-            if not VK_ID.fullmatch(video_id) or video.get("is_private") or video.get("can_view") == 0:
+            if not VK_ID.fullmatch(video_id) or not vk_available(video):
                 continue
-            author = video.get("owner_name", "")
-        if video_id not in seen and video.get("title"):
-            result.append({"id": video_id, "title": video["title"], "author": author,
+            author = video.get("owner_name")
+        title = video.get("title")
+        if video_id not in seen and isinstance(title, str) and title.strip():
+            result.append({"id": video_id, "title": title.strip(), "author": author or "",
                            "duration": video.get("duration") or 0})
             seen.add(video_id)
         if len(result) == LIMIT:
@@ -73,48 +132,76 @@ def search(source, query):
 
 
 def web_url(value):
-    return isinstance(value, str) and urlsplit(value).scheme in ("https", "http") and bool(urlsplit(value).hostname)
+    if not isinstance(value, str) or re.search(r"[\x00-\x20\x7f]", value):
+        return False
+    try:
+        parts = urlsplit(value)
+        return (parts.scheme in ("https", "http") and parts.hostname is not None
+                and parts.username is None and (parts.port is None or parts.port > 0))
+    except ValueError:
+        return False
 
 
 def vk_stream(files):
+    if not isinstance(files, dict):
+        return None
     for key in ("hls", "hls_url", "hls_ondemand"):
         if web_url(files.get(key)):
             return files[key], "m3u8"
-    for height in (1080, 720, 480, 360, 240, 144, 1440, 2160):
+    for height in (2160, 1440, 1080, 720, 480, 360, 240, 144):
         for key in ("mp4_%d" % height, "url%d" % height, "cache%d" % height):
             if web_url(files.get(key)):
                 return files[key], "mp4"
 
 
+def vk_embed_stream(player):
+    if not web_url(player) or not is_vk_embed(urlsplit(player)):
+        return None
+    html = fetch(player).decode("utf-8", "replace")
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\bplayerParams\s*=\s*(?=\{)", html):
+        try:
+            options, _ = decoder.raw_decode(html, match.end())
+        except ValueError:
+            continue
+        entries = options.get("params")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            direct = vk_stream(entry)
+            if direct:
+                return direct
+
+
 def resolve(source, video_id):
     if source == "rutube":
         url = "https://rutube.ru/api/play/options/%s/?format=json" % video_id
-        options = json.loads(fetch(url)).get("video_balancer") or {}
-        for key in ("m3u8", "hls", "default"):
-            value = options.get(key)
-            if web_url(value):
-                path = urlsplit(value).path.lower()
-                if key != "default" or path.endswith(".m3u8"):
-                    return value, "m3u8"
-                if path.endswith(".mp4"):
-                    return value, "mp4"
+        payload = fetch_json(url)
+        access = payload.get("acl_access")
+        if (not rutube_available(payload) or payload.get("has_video") == 0
+                or isinstance(access, dict) and access.get("allowed") == 0):
+            raise VideoError("RUTUBE ограничил доступ к этому видео.")
+        if payload.get("drm_token"):
+            raise VideoError("Для этого видео RUTUBE требует DRM.")
+        options = payload.get("video_balancer")
+        if isinstance(options, dict):
+            for key, extension in (("m3u8", "m3u8"), ("hls", "m3u8"), ("default", None), ("mp4", "mp4")):
+                value = options.get(key)
+                if web_url(value):
+                    path = urlsplit(value).path.lower()
+                    detected = path.rsplit(".", 1)[-1]
+                    if detected in ("m3u8", "mp4"):
+                        return value, detected
+                    if extension:
+                        return value, extension
     else:
-        videos = vk("get", videos=video_id)
-        if videos and not videos[0].get("is_private") and videos[0].get("can_view") != 0:
-            video = videos[0]
-            direct = vk_stream(video.get("files") or {})
+        owner_id, item_id = video_id.split("_")
+        for video in vk("get", videos=video_id):
+            if not isinstance(video, dict) or not vk_available(video):
+                continue
+            if str(video.get("owner_id", owner_id)) != owner_id or str(video.get("id", item_id)) != item_id:
+                continue
+            direct = vk_stream(video.get("files")) or vk_embed_stream(video.get("player"))
             if direct:
                 return direct
-            player = video.get("player")
-            if web_url(player):
-                parts = urlsplit(player)
-                if parts.hostname in ("vk.com", "vk.ru", "vkvideo.ru") and parts.path == "/video_ext.php":
-                    html = fetch(player).decode("utf-8", "replace")
-                    match = re.search(r"\bplayerParams\s*=\s*", html)
-                    if match:
-                        params, _ = json.JSONDecoder().raw_decode(html[match.end():])
-                        for entry in params.get("params", []):
-                            direct = vk_stream(entry)
-                            if direct:
-                                return direct
     raise VideoError("Источник не выдал доступный HLS или MP4. Выберите другой ролик.")

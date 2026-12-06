@@ -34,17 +34,24 @@
     }
 
     function httpUrl(value) {
-        return typeof value === 'string' && /^https?:\/\/[^/\s]+\//i.test(value);
+        return typeof value === 'string' && /^https?:\/\/[^/@\s]+\/\S*$/i.test(value);
     }
 
     function vkStream(files) {
+        if (!files || typeof files !== 'object') return;
         var candidates = ['hls', 'hls_url', 'hls_ondemand'];
-        [1080, 720, 480, 360, 240, 144, 1440, 2160].forEach(function (height) {
+        [2160, 1440, 1080, 720, 480, 360, 240, 144].forEach(function (height) {
             candidates.push('mp4_' + height, 'url' + height, 'cache' + height);
         });
         for (var i = 0; i < candidates.length; i++) {
             if (httpUrl(files[candidates[i]])) return files[candidates[i]];
         }
+    }
+
+    function available(video) {
+        return video && !video.is_paid && !video.is_deleted && !video.is_hidden && !video.is_locked &&
+            !video.is_audio && !video.is_private && !video.content_restricted && !video.processing &&
+            !video.converting && !video.upcoming && String(video.can_view) !== '0' && video.can_view !== false;
     }
 
     function direct(path, params) {
@@ -77,11 +84,10 @@
             var items = [];
             var seen = {};
             videos.forEach(function (video) {
+                if (!available(video)) return;
                 var id = rutube ? video.id : video.owner_id + '_' + video.id;
                 var valid = rutube ? /^[0-9a-f]{32}$/.test(id) : /^-?[1-9]\d*_[1-9]\d*$/.test(id);
                 if (!valid || seen[id] || !video.title || items.length >= 20) return;
-                if (video.is_paid || video.is_deleted || video.is_hidden || video.is_locked ||
-                        video.is_audio || video.is_private || video.can_view === 0) return;
                 seen[id] = true;
                 items.push({id: id, title: video.title, duration: video.duration || 0,
                     author: rutube && video.author ? video.author.name : video.owner_name || ''});
@@ -100,8 +106,15 @@
         } else if (rutube) {
             get('https://rutube.ru/api/play/options/' + encodeURIComponent(params.id) + '/?format=json',
                 null, function (data) {
+                    if (!available(data) || data.has_video === false || data.has_video === 0 ||
+                            data.drm_token || (data.acl_access && data.acl_access.allowed === false)) {
+                        return fail('Этот ролик недоступен для прямого воспроизведения.');
+                    }
                     var opts = data.video_balancer || {};
-                    stream(opts.m3u8 || opts.hls || (/\.(mp4|m3u8)([?#]|$)/i.test(opts['default']) && opts['default']));
+                    var urls = [opts.m3u8, opts.hls];
+                    if (/\.(mp4|m3u8)([?#]|$)/i.test(opts['default'])) urls.push(opts['default']);
+                    urls.push(opts.mp4);
+                    stream(urls.filter(httpUrl)[0]);
                 });
         } else {
             var token = localStorage.getItem(tokenKey);
@@ -117,16 +130,22 @@
                 var items = data.response.items;
                 if (searching) return results(items);
                 var video = items[0] || {};
-                if (video.is_private || video.can_view === 0) return fail(noStream);
+                if (!available(video) || video.owner_id + '_' + video.id !== params.id) return fail(noStream);
                 var url = vkStream(video.files || {});
                 if (url) return stream(url);
                 if (!/^https:\/\/(?:vk\.com|vk\.ru|vkvideo\.ru)\/video_ext\.php\?/.test(video.player)) return fail(noStream);
                 get(video.player, null, function (html) {
-                    var match = /\bplayerParams\s*=\s*(\{[\s\S]+?\})\s*;/.exec(html);
-                    var entries = match && JSON.parse(match[1]).params || [];
-                    for (var i = 0; i < entries.length; i++) {
-                        url = vkStream(entries[i]);
-                        if (url) return stream(url);
+                    var blocks = /\bplayerParams\s*=\s*(\{[\s\S]+?\})\s*;/g;
+                    var match;
+                    while ((match = blocks.exec(html))) {
+                        var entries;
+                        try { entries = JSON.parse(match[1]).params; }
+                        catch (_) { continue; }
+                        if (!Array.isArray(entries)) continue;
+                        for (var i = 0; i < entries.length; i++) {
+                            url = vkStream(entries[i]);
+                            if (url) return stream(url);
+                        }
                     }
                     fail(noStream);
                 }, 'text');
