@@ -111,6 +111,41 @@ class ProviderTests(unittest.TestCase):
             {"q": "Название", "count": 20, "sort": 2, "adult": 0, "access_token": "configured-token", "v": "5.199"},
         )
 
+    def test_vk_invalid_user_token_falls_back_to_public_search_and_play(self):
+        error = {"error": {"error_code": 5}}
+        token = "invalid-user-token"
+        video = {"owner_id": -42, "id": 7, "title": "Серия 1"}
+        stream = "https://cdn.example/video.m3u8"
+        responses = [
+            error,
+            {"data": {"access_token": "guest-sample", "expired_at": time.time() + 3600}},
+            {"response": {"catalog_videos": [{"video": video}]}},
+            error,
+            {"response": {"items": [dict(video, files={"hls_fmp4": stream})]}},
+        ]
+        with patch.dict(os.environ, VK_ACCESS_TOKEN=token), patch.object(providers, "vk_guest_session", None):
+            with patch.object(providers, "fetch_json", side_effect=responses) as fetch_json:
+                results = providers.search("vk", "Название")
+                self.assertEqual([item["id"] for item in results], ["-42_7"])
+                self.assertEqual(providers.resolve("vk", results[0]["id"]), (stream, "m3u8"))
+            self.assertEqual(os.environ["VK_ACCESS_TOKEN"], token)
+        paths = [entry.args[0].split("?")[0] for entry in fetch_json.call_args_list]
+        self.assertEqual(paths, [
+            "https://api.vk.com/method/video.search",
+            "https://login.vk.com/",
+            "https://api.vkvideo.ru/method/catalog.getVideoSearchWeb2",
+            "https://api.vk.com/method/video.get",
+            "https://api.vk.com/method/video.getByIds",
+        ])
+
+    def test_vk_access_control_errors_do_not_start_guest_search(self):
+        for code in (14, 15, 17):
+            with self.subTest(code=code), patch.dict(os.environ, VK_ACCESS_TOKEN="configured-token"):
+                with patch.object(providers, "fetch_json", return_value={"error": {"error_code": code}}) as fetch:
+                    with self.assertRaises(providers.ConfigurationError):
+                        providers.search("vk", "Название")
+                fetch.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

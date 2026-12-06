@@ -78,13 +78,15 @@
         }
 
         function get(url, form, callback, type, onError) {
+            // Android sends objects as JSON. VK expects a URL-encoded POST body.
+            var body = form ? $.param(form) : false;
             network.timeout(onError ? 6000 : 20000);
             network['native'](url, function (data) {
                 try { callback(data); }
                 catch (_) { fail('Не удалось прочитать ответ источника.'); }
             }, onError || function () {
                 fail('Нет доступа к источнику. В браузере укажите адрес сервера в настройках Showoff.');
-            }, form || false, {dataType: type || 'json'});
+            }, body, {dataType: type || 'json'});
         }
 
         function results(videos) {
@@ -258,6 +260,7 @@
                 form.access_token = token;
                 form.v = '5.199';
                 get('https://api.vk.com/method/video.' + (searching ? 'search' : 'get'), form, function (data) {
+                    if (data.error && Number(data.error.error_code) === 5) return guestRequest(false);
                     if (data.error) return fail('Ошибка VK API (' + Number(data.error.error_code) + '). Проверьте личный токен или очистите его для гостевого режима.');
                     if (searching) results(data.response.items);
                     else openVkVideo(data.response.items);

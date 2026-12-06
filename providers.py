@@ -98,23 +98,27 @@ def vk_guest_call(url, params):
 
 def vk(method, **params):
     token = os.environ.get("VK_ACCESS_TOKEN", "").strip()
+    guest = not token
     field = "items"
     if token:
         payload = fetch_json("https://api.vk.com/method/video." + method,
                              dict(params, access_token=token, v="5.199"))
-    elif method == "search":
-        url = "https://api.vkvideo.ru/method/catalog.getVideoSearchWeb2?" + VK_GUEST_QUERY
-        payload = vk_guest_call(url, {"q": params["q"], "count": params["count"], "content_type": "video"})
-        field = "catalog_videos"
-    else:
-        url = "https://api.vk.com/method/video.getByIds?" + VK_GUEST_QUERY
-        payload = vk_guest_call(url, {"videos": params["videos"], "video_fields": "files"})
+        error = payload.get("error")
+        guest = isinstance(error, dict) and error.get("error_code") == 5
+    if guest:
+        if method == "search":
+            url = "https://api.vkvideo.ru/method/catalog.getVideoSearchWeb2?" + VK_GUEST_QUERY
+            payload = vk_guest_call(url, {"q": params["q"], "count": params["count"], "content_type": "video"})
+            field = "catalog_videos"
+        else:
+            url = "https://api.vk.com/method/video.getByIds?" + VK_GUEST_QUERY
+            payload = vk_guest_call(url, {"videos": params["videos"], "video_fields": "files"})
 
     error = payload.get("error")
     if isinstance(error, dict):
         code = error.get("error_code")
         if code in (5, 27, 28):
-            if token:
+            if not guest:
                 raise ConfigurationError("Укажите действующий пользовательский токен VK.")
             raise VideoError("VK отклонил гостевую сессию.")
         if code in (14, 17):
@@ -122,7 +126,7 @@ def vk(method, **params):
         if code == 6:
             raise VideoError("Слишком много запросов к VK. Повторите позже.")
         if code in (7, 15, 30, 203, 204):
-            if method == "search" and token:
+            if method == "search" and not guest:
                 raise ConfigurationError("Токен VK не имеет доступа к поиску видео.")
             if method == "search":
                 raise VideoError("VK ограничил гостевой поиск.")
