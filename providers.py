@@ -170,6 +170,23 @@ def rutube_available(video):
                    ("is_paid", "is_deleted", "is_hidden", "is_locked", "is_audio"))
 
 
+def rutube_channel_groups(categories):
+    groups = []
+    seen = {"все прямые эфиры"}
+    for category in categories if isinstance(categories, list) else ():
+        if not isinstance(category, dict) or category.get("id") in (1, "1"):
+            continue
+        name = category.get("name")
+        if not isinstance(name, str):
+            continue
+        name = " ".join(name.split())
+        key = name.casefold()
+        if name and key not in seen:
+            seen.add(key)
+            groups.append(name)
+    return groups
+
+
 def rutube_channels():
     channels = {}
     for page in range(1, 6):
@@ -192,8 +209,12 @@ def rutube_channels():
                 continue
             author = channel.get("author")
             avatar = author.get("avatar_url") if isinstance(author, dict) else None
-            channels.setdefault(channel_id, {"id": channel_id, "title": title,
-                "thumbnail": https_thumbnail(avatar) or https_thumbnail(channel.get("thumbnail_url"))})
+            channels.setdefault(channel_id, {
+                "id": channel_id,
+                "title": title,
+                "thumbnail": https_thumbnail(channel.get("thumbnail_url")) or https_thumbnail(avatar),
+                "groups": rutube_channel_groups(channel.get("broadcast_category")),
+            })
         if not results or not feed.get("has_next"):
             break
     return list(channels.values())

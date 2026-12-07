@@ -15,15 +15,23 @@ import server
 class ProviderTests(unittest.TestCase):
     def test_rutube_catalog_keeps_only_public_live_channels_and_merges_pages(self):
         channel = {"id": "a" * 32, "title": " RUTUBE  TV ", "is_livestream": True, "stream_type": "broadcast",
-                   "author": {"avatar_url": "https://pic.rtbcdn.ru/logo.jpg"}}
+                   "author": {"avatar_url": "https://pic.rtbcdn.ru/author.jpg"},
+                   "thumbnail_url": "https://pic.rtbcdn.ru/channel.jpg",
+                   "broadcast_category": [{"id": 1, "name": "Все прямые эфиры"}, {"name": " ВСЕ  ПРЯМЫЕ ЭФИРЫ "},
+                                          {"id": 4, "name": " Федеральные "}, {"name": "федеральные"},
+                                          {"id": 5, "name": "Кино  и  сериалы"}, {"name": " "}, None]}
         filtered = [dict(channel, id="b" * 32, is_paid=True), dict(channel, id="c" * 32, origin_type="ifrm"),
                     dict(channel, id="d" * 32, is_adult=True), dict(channel, id="e" * 32, is_livestream=False)]
+        fallback = dict(channel, id="f" * 32, thumbnail_url="http://pic.rtbcdn.ru/insecure.jpg", broadcast_category=None)
         feeds = [{"results": [channel, *filtered], "has_next": True},
-                 {"results": [channel, dict(channel, id="f" * 32)], "has_next": False}]
+                 {"results": [channel, fallback], "has_next": False}]
         with patch.object(providers, "fetch_json", side_effect=feeds) as request:
             items = providers.rutube_channels()
-        self.assertEqual(items, [{"id": code * 32, "title": "RUTUBE TV", "thumbnail": "https://pic.rtbcdn.ru/logo.jpg"}
-                                 for code in "af"])
+        self.assertEqual(items, [
+            {"id": channel["id"], "title": "RUTUBE TV", "thumbnail": channel["thumbnail_url"],
+             "groups": ["Федеральные", "Кино и сериалы"]},
+            {"id": fallback["id"], "title": "RUTUBE TV", "thumbnail": channel["author"]["avatar_url"], "groups": []},
+        ])
         self.assertEqual(request.call_args_list, [call(providers.RUTUBE_TV_LIST + str(page)) for page in (1, 2)])
 
     def test_rutube_live_reads_hls_and_respects_access(self):

@@ -152,6 +152,22 @@
             d.resolve({items: items});
         }
 
+        function channelGroups(categories) {
+            var groups = [];
+            var seen = Object.create(null);
+            seen['все прямые эфиры'] = true;
+            (Array.isArray(categories) ? categories : []).forEach(function (category) {
+                if (!category || String(category.id) === '1' || typeof category.name !== 'string') return;
+                var name = category.name.trim().replace(/\s+/g, ' ');
+                var key = name.toLowerCase();
+                if (name && !seen[key]) {
+                    seen[key] = true;
+                    groups.push(name);
+                }
+            });
+            return groups;
+        }
+
         function channels(page, items, seen) {
             get(rutubeTv + page, null, function (data) {
                 if (!Array.isArray(data.results)) return fail('RUTUBE вернул неверный список телеканалов.');
@@ -163,8 +179,8 @@
                     var title = typeof channel.title === 'string' ? $.trim(channel.title).replace(/\s+/g, ' ') : '';
                     if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id) || seen[id] || !title) return;
                     seen[id] = true;
-                    items.push({id: id, title: title, thumbnail: httpsThumbnail(channel.author && channel.author.avatar_url) ||
-                        httpsThumbnail(channel.thumbnail_url)});
+                    items.push({id: id, title: title, thumbnail: httpsThumbnail(channel.thumbnail_url) ||
+                        httpsThumbnail(channel.author && channel.author.avatar_url), groups: channelGroups(channel.broadcast_category)});
                 });
                 if (data.results.length && data.has_next && page < 5) channels(page + 1, items, seen);
                 else d.resolve({items: items});
@@ -1933,10 +1949,272 @@
 
     var tvTitle = 'ТВ RUTUBE';
 
+    function tvStyles() {
+        if (document.getElementById('showoff-tv-style')) return;
+        var css = [
+            '.showoff-tv-head,.showoff-tv-body{padding:0 1.65em}',
+            '.showoff-tv-head{padding-bottom:.95em}.showoff-tv-heading,.showoff-tv-tools{display:flex;align-items:center;flex-wrap:wrap}',
+            '.showoff-tv-heading{margin:.35em 0 .8em;justify-content:space-between}.showoff-tv-heading h2{font-size:1.75em;font-weight:600;margin:0}',
+            '.showoff-tv-hint,.showoff-tv-count{opacity:.76}.showoff-tv-count{margin-left:auto;font-variant-numeric:tabular-nums}',
+            '.showoff-tv-tool{display:inline-flex;align-items:center;border-radius:.65em;padding:.6em .95em;background:rgba(155,164,188,.18);margin:0 .55em .28em 0;max-width:100%}',
+            '.showoff-tv-tool span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:18em}.showoff-tv-tool svg,.showoff-tv-star svg{width:1.1em;height:1.1em;flex:none;margin-right:.5em}',
+            '.showoff-tv-tool.active{background:#d6e5ff;color:#152842}.showoff-tv-tool.focus{background:#fff;color:#131927}',
+            '.showoff-tv-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1.25em 1em;padding:.42em .22em 2em}',
+            '.showoff-tv-card{min-width:0;border-radius:.7em;position:relative;background:rgba(105,115,140,.18);cursor:pointer}',
+            '.showoff-tv-card.focus{outline:.2em solid #fff;outline-offset:.14em;background:#f3f5fa;color:#151925}',
+            '.showoff-tv-art{position:relative;overflow:hidden;border-radius:.7em .7em 0 0;background:#23334a;color:#e0e9fb;text-align:center}',
+            '.showoff-tv-art:before{content:"";display:block;padding-top:56.25%}.showoff-tv-art img,.showoff-tv-initials{position:absolute;top:0;left:0;width:100%;height:100%}',
+            '.showoff-tv-art img{object-fit:contain;background:#151921;opacity:0}.showoff-tv-art img.loaded{opacity:1}.showoff-tv-initials{display:flex;align-items:center;justify-content:center;font-size:2.55em;font-weight:600;letter-spacing:.02em}',
+            '.showoff-tv-star{position:absolute;right:.45em;top:.45em;display:flex;padding:.35em;background:#192335;color:#fff;border-radius:50%}.showoff-tv-star svg{margin:0}',
+            '.showoff-tv-copy{padding:.65em .8em .75em}.showoff-tv-name,.showoff-tv-group{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+            '.showoff-tv-name{font-size:1.16em;font-weight:600}.showoff-tv-group{font-size:.87em;opacity:.76;margin-top:.25em}.showoff-tv-empty{padding:1em .2em}',
+            '@media(min-width:1650px){.showoff-tv-grid{grid-template-columns:repeat(5,minmax(0,1fr))}}',
+            '@media(max-width:850px){.showoff-tv-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}',
+            '@media(max-width:560px){.showoff-tv-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:.9em .7em}.showoff-tv-head,.showoff-tv-body{padding-left:1em;padding-right:1em}.showoff-tv-heading{display:block}.showoff-tv-hint{margin-top:.3em;font-size:.85em}.showoff-tv-count{margin-left:0}}'
+        ].join('\n');
+        $('<style id="showoff-tv-style"></style>').text(css).appendTo(document.head);
+    }
+
+    function channelName(title) {
+        var name = title.replace(/^прямой эфир\s+(?:телеканала?\s+)?/i, '').replace(/^«(.+)»$/, '$1');
+        return name || title;
+    }
+
+    function rutubeMediaUrl(url) {
+        return typeof url === 'string' && /^https:\/\/(?:[a-z0-9-]+\.)*(?:rutube\.ru|rtbcdn\.ru)(?::443)?\/\S*$/i.test(url);
+    }
+
+    var androidTvBinaryUnavailable = false;
+
+    function supportsAndroidTvBinary() {
+        if (androidTvBinaryUnavailable || !window.AndroidJS || typeof window.AndroidJS.appVersion !== 'function') return false;
+        try {
+            // The official Android bridge added binary HTTP responses in v1.12.5.
+            var version = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+.]|$)/i.exec(window.AndroidJS.appVersion());
+            if (!version) return false;
+            var major = Number(version[1]), minor = Number(version[2]), patch = Number(version[3]);
+            return major > 1 || major === 1 && (minor > 12 || minor === 12 && patch >= 5);
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function androidTvHls(url) {
+        return rutubeMediaUrl(url) && Lampa.Platform.is('android') && supportsAndroidTvBinary() &&
+            typeof window.AndroidJS.httpReq === 'function' && Lampa.Android && Lampa.Android.httpReq &&
+            window.Hls && Hls.DefaultConfig && typeof Hls.DefaultConfig.loader === 'function' && Hls.isSupported();
+    }
+
+    function notifyTvFallback() {
+        if (Lampa.Noty) Lampa.Noty.show('Для переключения каналов стрелками обновите Lampa для Android или подключите сервер Showoff.');
+    }
+
+    function withAndroidTvHls(url, change) {
+        if (!androidTvHls(url)) return change();
+        var defaults = Hls.DefaultConfig;
+        var StandardLoader = defaults.loader;
+        defaults.loader = function (config) {
+            var fallback = new StandardLoader(config);
+            var pending;
+            var fallbackActive;
+            var loader = this;
+            var stats = loader.stats = fallback.stats;
+
+            loader.load = function (context, options, callbacks) {
+                loader.context = context;
+                if (!rutubeMediaUrl(context.url)) {
+                    fallbackActive = true;
+                    return fallback.load(context, options, callbacks);
+                }
+                fallbackActive = false;
+
+                var binary = context.responseType === 'arraybuffer';
+                var timeout = Number(options.timeout) || 15000;
+                var headers = {};
+                if (context.rangeEnd > context.rangeStart) {
+                    headers.Range = 'bytes=' + context.rangeStart + '-' + (context.rangeEnd - 1);
+                }
+                stats.aborted = false;
+                stats.loading.start = performance.now();
+                stats.loading.first = stats.loading.end = 0;
+                var request = pending = {callbacks: callbacks, context: context};
+                function finish() {
+                    if (pending !== request) return false;
+                    pending = null;
+                    clearTimeout(request.timer);
+                    return true;
+                }
+                request.timer = setTimeout(function () {
+                    if (finish()) callbacks.onTimeout(stats, context, null);
+                }, timeout);
+                Lampa.Android.httpReq({url: context.url, method: 'GET', headers: headers, timeout: timeout,
+                    returnHeaders: true, dataType: binary ? 'base64' : 'json'}, {
+                    complite: function (response) {
+                        if (!finish()) return;
+                        var data;
+                        try {
+                            if (typeof response === 'string') response = JSON.parse(response);
+                            data = response.body;
+                            if (typeof data !== 'string') throw new Error('Empty HLS response');
+                            if (binary && response.encoding === 'base64') {
+                                var bytes = atob(data);
+                                var buffer = new Uint8Array(bytes.length);
+                                for (var i = 0; i < bytes.length; i++) buffer[i] = bytes.charCodeAt(i);
+                                data = buffer.buffer;
+                            }
+                        } catch (_) {
+                            return callbacks.onError({code: 502, text: 'Неверный ответ Android HTTP'}, context, null, stats);
+                        }
+                        if (binary && response.encoding !== 'base64') {
+                            if (data === '[Response too large, skipped]') {
+                                return callbacks.onError({code: 413, text: 'Слишком большой сегмент HLS'}, context, null, stats);
+                            }
+                            if (!androidTvBinaryUnavailable) notifyTvFallback();
+                            androidTvBinaryUnavailable = true;
+                            return callbacks.onError({code: 415, text: 'Android не поддерживает бинарную загрузку HLS'}, context, null, stats);
+                        }
+                        stats.loaded = stats.total = binary ? data.byteLength : data.length;
+                        stats.loading.first = stats.loading.end = performance.now();
+                        stats.bwEstimate = stats.loaded * 8000 / Math.max(1, stats.loading.end - stats.loading.start);
+                        callbacks.onSuccess({url: response.currentUrl || context.url, data: data, code: 200}, stats, context, null);
+                    },
+                    error: function (response) {
+                        if (finish()) callbacks.onError({code: Number(response && response.status) || 0, text: 'Android HTTP'}, context, null, stats);
+                    }
+                });
+            };
+
+            loader.abort = function () {
+                if (fallbackActive) return fallback.abort();
+                if (!pending) return;
+                var request = pending;
+                pending = null;
+                clearTimeout(request.timer);
+                stats.aborted = true;
+                if (request.callbacks.onAbort) request.callbacks.onAbort(stats, request.context, null);
+            };
+            loader.destroy = function () {
+                if (pending) clearTimeout(pending.timer);
+                pending = null;
+                fallback.destroy();
+            };
+        };
+        try { return change(); }
+        finally { defaults.loader = StandardLoader; }
+    }
+
+    function launchTvPlayer(options) {
+        var player = Lampa.Player;
+        var useNativeHttp = androidTvHls(options.url);
+        var external = !useNativeHttp && rutubeMediaUrl(options.url) && Lampa.Platform.is('android') && window.AndroidJS &&
+            typeof window.AndroidJS.openPlayer === 'function';
+        var mode = external ? 'android' : 'inner';
+        options.launch_player = mode;
+        if (useNativeHttp) options.hls_type = 'hlsjs';
+        if (external) notifyTvFallback();
+        if (player.runas) player.runas(mode);
+        try {
+            return withAndroidTvHls(options.url, function () { return player.iptv(options); });
+        } finally {
+            if (player.runas) player.runas('');
+        }
+    }
+
+    function startTvSession(channels, position, first, onTune) {
+        var tv = Lampa.PlayerIPTV;
+        var request, pending = -1, revision = 0, candidate, listening = false, disposed = false;
+
+        function item(index, data) {
+            var channel = channels[index];
+            // Lampa inserts this name into its IPTV panel template.
+            return {position: index, name: String(channel.title).replace(/</g, '＜'), group: 'RUTUBE',
+                logo: channel.thumbnail, url: data.url, hls_type: data.hls_type};
+        }
+
+        var playing = item(position, first);
+        var options = {title: playing.name, url: playing.url, hls_type: first.hls_type, position: position,
+            total: channels.length, onGetChannel: select, onPlay: tuned,
+            onGetProgram: function (channel, pos, container) { container.text('Телепрограмма недоступна'); }};
+
+        function cancel() {
+            revision++;
+            pending = -1;
+            if (request) request.abort();
+            request = null;
+            candidate = null;
+        }
+
+        // PlayerIPTV needs a playable channel synchronously, including while a new URL is loading.
+        function select(index) {
+            if (index === playing.position || disposed) {
+                cancel();
+                return playing;
+            }
+            if (candidate && candidate.position === index) return candidate;
+            if (index !== pending && channels[index]) {
+                cancel();
+                pending = index;
+                var version = revision;
+                request = providerRequest('/play', {source: 'rutube', id: channels[index].id, live: 1}, function (data) {
+                    if (disposed || version !== revision || tv.playning() !== options) return;
+                    request = null;
+                    candidate = item(index, data);
+                    withAndroidTvHls(data.url, function () {
+                        tv.redrawChannel();
+                        tv.play();
+                    });
+                }, function (message) {
+                    if (disposed || version !== revision || tv.playning() !== options) return;
+                    request = null;
+                    Lampa.Noty.show(channels[index].title.replace(/</g, '＜') + ' · ' + message);
+                });
+            }
+            return playing;
+        }
+
+        function tuned(channel) {
+            playing = channel;
+            options.title = channel.name;
+            options.url = channel.url;
+            options.position = channel.position;
+            onTune(channels[channel.position]);
+            if (!listening) {
+                listening = true;
+                Lampa.Keypad.listener.follow('keydown', arrow);
+                Lampa.Player.listener.follow('destroy', dispose);
+            }
+            candidate = null;
+            pending = -1;
+        }
+
+        function arrow(event) {
+            if (!event.enabled || tv.playning() !== options || !event.event ||
+                    ['player', 'player_tv', 'player-loading'].indexOf(Lampa.Controller.enabled().name) < 0) return;
+            var up = event.code === 38 || event.code === 29460;
+            if (!up && event.code !== 40 && event.code !== 29461) return;
+            event.event.preventDefault();
+            if (up) tv.prevChannel();
+            else tv.nextChannel();
+        }
+
+        function dispose() {
+            disposed = true;
+            cancel();
+            Lampa.Keypad.listener.remove('keydown', arrow);
+            Lampa.Player.listener.remove('destroy', dispose);
+        }
+        launchTvPlayer(options);
+        return dispose;
+    }
+
     function TvChannels() {
         var screen = this;
-        var scroll = new Lampa.Scroll({mask: true, over: true});
-        var catalog, stream, channels, last, filter = '', closed = false;
+        var scroll = new Lampa.Scroll({over: true, nopadding: true});
+        var root = $('<div class="showoff-tv-screen"></div>');
+        var head = $('<div class="showoff-tv-head"></div>').appendTo(root);
+        var catalog, stream, channels, last, stopTv, filter = '', group = '', favoritesOnly = false, closed = false;
+        var favorites = Lampa.Storage.get('showoff_tv_favorites', []) || [];
+        if (!Array.isArray(favorites)) favorites = [];
 
         function active() {
             var activity = Lampa.Activity.active();
@@ -1944,19 +2222,25 @@
         }
 
         function focus() {
-            Lampa.Controller.collectionSet(scroll.render());
-            Lampa.Controller.collectionFocus(last, scroll.render());
+            Lampa.Controller.collectionSet(root);
+            Lampa.Controller.collectionFocus(last, root);
         }
 
-        function action(title, enter) {
-            var button = $('<div class="torrent-item selector"><div class="torrent-item__title"></div></div>');
-            button.find('.torrent-item__title').text(title);
-            button.on('hover:enter', enter).on('hover:focus', function () {
+        function bind(button, enter, inGrid) {
+            return button.on('hover:enter', enter).on('hover:focus', function () {
                 last = this;
-                scroll.update(button, true);
+                if (inGrid) scroll.update(button, true);
             });
-            scroll.append(button);
-            return button;
+        }
+
+        function icon(name) {
+            return '<svg aria-hidden="true"><use xlink:href="#sprite-' + name + '"></use></svg>';
+        }
+
+        function tool(tools, title, symbol, enter, enabled) {
+            var button = $('<div class="showoff-tv-tool selector" role="button"></div>').append(icon(symbol));
+            $('<span></span>').text(title).appendTo(button);
+            return bind(button.toggleClass('active', !!enabled), enter).appendTo(tools);
         }
 
         function cancelStream() {
@@ -1970,42 +2254,116 @@
             stream = providerRequest('/play', {source: 'rutube', id: channel.id, live: 1}, function (data) {
                 screen.activity.loader(false);
                 if (!active()) return;
-                // Lampa renders the IPTV channel name in an HTML template.
-                var name = String(channel.title).replace(/</g, '＜');
-                var item = {name: name, logo: channel.thumbnail, group: 'RUTUBE', url: data.url};
-                Lampa.Player.iptv({title: name, url: data.url, hls_type: data.hls_type, position: 0, total: 1,
-                    onGetChannel: function () { return item; },
-                    onGetProgram: function (channel, position, container) { container.text('Телепрограмма недоступна'); }});
+                if (stopTv) stopTv();
+                stopTv = startTvSession(channels, channels.indexOf(channel), data, function (tuned) {
+                    var card = root.find('.showoff-tv-card').filter(function () {
+                        return this.getAttribute('data-tv-id') === tuned.id;
+                    })[0];
+                    if (card) last = card;
+                });
             }, function (message) {
                 screen.activity.loader(false);
                 if (active()) Lampa.Noty.show(message);
             });
         }
 
-        function draw() {
+        function channelCard(channel) {
+            var name = channelName(channel.title);
+            var card = $('<div class="showoff-tv-card selector" role="button"></div>').attr({
+                'data-tv-id': channel.id, 'aria-label': name, title: name
+            });
+            var art = $('<div class="showoff-tv-art" aria-hidden="true"></div>').appendTo(card);
+            var initials = name.split(/\s+/).slice(0, 2).map(function (word) { return word.charAt(0); }).join('');
+            $('<div class="showoff-tv-initials"></div>').text(initials.toUpperCase()).appendTo(art);
+            if (httpsThumbnail(channel.thumbnail)) {
+                $(document.createElement('img')).attr({alt: '', loading: 'lazy', decoding: 'async'})
+                    .one('load', function () { $(this).addClass('loaded'); })
+                    .one('error', function () { $(this).remove(); }).attr('src', channel.thumbnail).appendTo(art);
+            }
+            function markFavorite(added) {
+                art.find('.showoff-tv-star').remove();
+                if (added) $('<div class="showoff-tv-star"></div>').append(icon('star')).appendTo(art);
+            }
+            markFavorite(favorites.indexOf(channel.id) >= 0);
+            var copy = $('<div class="showoff-tv-copy"></div>').appendTo(card);
+            $('<div class="showoff-tv-name"></div>').text(name).appendTo(copy);
+            if (channel.groups && channel.groups.length) $('<div class="showoff-tv-group"></div>').text(channel.groups.join(' · ')).appendTo(copy);
+            bind(card, function () { play(channel); }, true).on('hover:long', function () {
+                var index = favorites.indexOf(channel.id);
+                if (index < 0) favorites.push(channel.id);
+                else favorites.splice(index, 1);
+                Lampa.Storage.set('showoff_tv_favorites', favorites);
+                if (favoritesOnly) draw();
+                else markFavorite(index < 0);
+            });
+            return card;
+        }
+
+        function draw(preferred) {
+            var previousId = last && $(last).attr('data-tv-id');
             scroll.clear();
+            head.empty();
             last = null;
-            action(filter ? 'Поиск · ' + filter : 'Найти канал', function () {
+            var heading = $('<div class="showoff-tv-heading"><h2>Телеканалы</h2></div>').appendTo(head);
+            $('<div class="showoff-tv-hint"></div>').text(favoritesOnly ?
+                'Удерживайте OK, чтобы убрать канал из избранного' : 'Удерживайте OK, чтобы добавить канал в избранное').appendTo(heading);
+            var tools = $('<div class="showoff-tv-tools"></div>').appendTo(head);
+            var search = tool(tools, filter || 'Найти канал', 'search', function () {
                 Lampa.Input.edit({title: 'Найти канал', value: filter, free: true, nosave: true}, function (value) {
                     if (!active()) return;
                     filter = $.trim(value || '');
-                    draw();
+                    draw('result');
                     Lampa.Controller.toggle('content');
                 });
+            }, filter);
+            var categories = [];
+            channels.forEach(function (channel) {
+                (channel.groups || []).forEach(function (name) {
+                    if (categories.indexOf(name) < 0) categories.push(name);
+                });
             });
+            var category = categories.length && tool(tools, group || 'Все категории', 'filter', function () {
+                Lampa.Select.show({title: 'Категория каналов', items: [''].concat(categories.sort()).map(function (name) {
+                    return {title: name || 'Все категории', value: name, selected: group === name};
+                }), onSelect: function (choice) {
+                    group = choice.value;
+                    draw('result');
+                    Lampa.Controller.toggle('content');
+                }, onBack: function () { Lampa.Controller.toggle('content'); }});
+            }, group);
+            var fav = tool(tools, 'Избранное', 'star', function () {
+                favoritesOnly = !favoritesOnly;
+                draw('favorites');
+            }, favoritesOnly).attr('aria-pressed', String(favoritesOnly));
+            var query = filter.toLowerCase().replace(/ё/g, 'е');
             var shown = channels.filter(function (channel) {
-                return channel.title.toLowerCase().indexOf(filter.toLowerCase()) !== -1;
+                return (!favoritesOnly || favorites.indexOf(channel.id) >= 0) &&
+                    (!group || (channel.groups || []).indexOf(group) >= 0) &&
+                    channel.title.toLowerCase().replace(/ё/g, 'е').indexOf(query) !== -1;
             });
+            var n = shown.length, lastDigit = n % 10, teens = n % 100 >= 11 && n % 100 <= 14;
+            var noun = !teens && lastDigit === 1 ? 'канал' : !teens && lastDigit >= 2 && lastDigit <= 4 ? 'канала' : 'каналов';
+            $('<div class="showoff-tv-count"></div>').text(n + ' ' + noun).appendTo(tools);
+            var grid = $('<div class="showoff-tv-grid"></div>');
             shown.forEach(function (channel) {
-                var item = action(channel.title, function () { play(channel); });
-                if (httpsThumbnail(channel.thumbnail)) {
-                    item.css({display: 'flex', alignItems: 'center'});
-                    $(document.createElement('img')).attr({alt: '', loading: 'lazy', decoding: 'async'})
-                        .css({width: '4.5em', height: '2.5em', objectFit: 'contain', marginRight: '1em'})
-                        .one('error', function () { $(this).remove(); }).attr('src', channel.thumbnail).prependTo(item);
-                }
+                var card = channelCard(channel).appendTo(grid);
+                if (channel.id === previousId) last = card[0];
             });
-            if (!shown.length) scroll.append($('<div class="settings-param-title"></div>').text('Каналы не найдены'));
+            scroll.append(grid);
+            if (!shown.length) {
+                scroll.append($('<div class="showoff-tv-empty"></div>').text(
+                    favoritesOnly && !favorites.length ? 'Пока нет избранных каналов.' : 'Каналы не найдены.'));
+                if (filter || group || favoritesOnly) {
+                    tool(grid, 'Показать все каналы', 'tv', function () {
+                        filter = group = '';
+                        favoritesOnly = false;
+                        draw('result');
+                    });
+                }
+            }
+            if (preferred === 'favorites') last = fav[0];
+            else if (!last || preferred === 'result') last = grid.find('.showoff-tv-card')[0] || (group && category ? category[0] : search[0]);
+            Lampa.Layer.update(root);
             if (active() && Lampa.Controller.enabled().name === 'content') focus();
         }
 
@@ -2021,17 +2379,19 @@
                 screen.activity.loader(false);
                 scroll.clear();
                 scroll.append($('<div class="settings-param-title"></div>').text(message));
-                last = action('Повторить загрузку каналов', load)[0];
+                last = tool(head.empty(), 'Повторить загрузку каналов', 'tv', load)[0];
                 if (active() && Lampa.Controller.enabled().name === 'content') focus();
             });
         }
 
         this.create = function () {
-            scroll.minus();
-            scroll.body().addClass('explorer-list');
+            tvStyles();
+            scroll.minus(head);
+            scroll.body().addClass('showoff-tv-body');
+            root.append(scroll.render());
             load();
         };
-        this.render = function (js) { return scroll.render(js); };
+        this.render = function (js) { return js ? root[0] : root; };
         this.start = function () {
             Lampa.Controller.add('content', {
                 toggle: focus,
@@ -2040,7 +2400,11 @@
                     else Lampa.Controller.toggle('head');
                 },
                 down: function () { Navigator.move('down'); },
-                left: function () { Lampa.Controller.toggle('menu'); },
+                right: function () { Navigator.move('right'); },
+                left: function () {
+                    if (Navigator.canmove('left')) Navigator.move('left');
+                    else Lampa.Controller.toggle('menu');
+                },
                 back: function () { Lampa.Activity.backward(); }
             });
             Lampa.Controller.toggle('content');
@@ -2051,6 +2415,7 @@
         };
         this.destroy = function () {
             closed = true;
+            if (stopTv) stopTv();
             if (catalog) catalog.abort();
             cancelStream();
             scroll.destroy();

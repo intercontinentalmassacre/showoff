@@ -48,15 +48,21 @@ test('a live broadcast carrying the film title stays out of the direct movie sea
 test('direct catalog paginates the official TV feed and ignores unavailable entries', () => {
     const {calls, request} = device();
     const channel = {id:'a'.repeat(32), title:'  RUTUBE  TV  ', stream_type:'broadcast', is_livestream:true,
-        author:{avatar_url:'https://pic.rtbcdn.ru/user/logo.jpg'}};
+        author:{avatar_url:'https://pic.rtbcdn.ru/user/logo.jpg'}, thumbnail_url:'https://pic.rtbcdn.ru/video/cover.jpg',
+        broadcast_category:[{id:1,name:'Все прямые эфиры'}, {name:' ВСЕ  ПРЯМЫЕ ЭФИРЫ '}, {id:4,name:' Федеральные '},
+            {name:'федеральные'}, {id:5,name:'Кино  и  сериалы'}, {name:' '}, null]};
+    const fallback = {...channel, id:'d'.repeat(32), thumbnail_url:'http://pic.rtbcdn.ru/insecure.jpg', broadcast_category:null};
     let result;
     request('/channels', {source:'rutube'}).done(data => {result = data;});
     assert.match(calls[0].url, /^https:\/\/rutube\.ru\/api\/v2\/video\/stream\/tvbroadcastinfo\/\?/);
     calls.shift().reply({results:[channel, {...channel, id:'b'.repeat(32), is_paid:true},
         {...channel, id:'c'.repeat(32), origin_type:'ifrm'}], has_next:true});
     assert.match(calls[0].url, /&page=2$/);
-    calls.shift().reply({results:[channel]});
-    assert.deepEqual(JSON.parse(JSON.stringify(result)), {items:[{id:channel.id, title:'RUTUBE TV', thumbnail:channel.author.avatar_url}]});
+    calls.shift().reply({results:[channel, fallback]});
+    assert.deepEqual(JSON.parse(JSON.stringify(result)), {items:[
+        {id:channel.id, title:'RUTUBE TV', thumbnail:channel.thumbnail_url, groups:['Федеральные', 'Кино и сериалы']},
+        {id:fallback.id, title:'RUTUBE TV', thumbnail:channel.author.avatar_url, groups:[]},
+    ]});
 });
 
 test('direct live playback checks access and selects a clear HLS playlist from the official response', () => {
