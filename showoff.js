@@ -493,7 +493,9 @@
         var initialResults = {};
         var initialErrors = {};
         var initialLoading = {};
+        var foundSeasons = {};
         var chooserFocus;
+        var contextEpisode;
 
         function preferredQuality() {
             var value = String(Lampa.Storage.get('showoff_preferred_quality', 'auto'));
@@ -522,7 +524,7 @@
             Lampa.Storage.set('showoff_preferred_source', id);
             updateFilterButton();
             if (!series) showMovies();
-            else if (seriesView === 'season') openSeason(chooserFocus);
+            else if (seriesView === 'season') openSeason(chooserFocus, contextEpisode);
             else showInitialView(seriesView);
         }
 
@@ -594,14 +596,39 @@
         }
 
         function showFilterMenu() {
+            var items = [
+                {title: 'Источник: ' + sourceName(preferredSource()), value: 'source'},
+                {title: 'Качество: ' + qualityName(preferredQuality()), value: 'quality'}
+            ];
+            var seasons = series ? availableSeasons() : [];
+            if (seasons.length) items.unshift({
+                title: seriesView === 'season' ? 'Сезон: ' + chooserFocus : 'Сезон', value: 'season'
+            });
             Lampa.Select.show({
                 title: 'Настройки Showoff',
-                items: [
-                    {title: 'Источник: ' + sourceName(preferredSource()), value: 'source'},
-                    {title: 'Качество: ' + qualityName(preferredQuality()), value: 'quality'}
-                ],
-                onSelect: function (item) { showFilterChoice(item.value); },
+                items: items,
+                onSelect: function (item) {
+                    if (item.value === 'season') showSeasonChoice();
+                    else showFilterChoice(item.value);
+                },
                 onBack: closeFilterMenu
+            });
+        }
+
+        function showSeasonChoice() {
+            Lampa.Select.show({
+                title: 'Сезон',
+                items: availableSeasons().map(function (number) {
+                    return {title: 'Сезон ' + number, number: number, selected: seriesView === 'season' && number === chooserFocus};
+                }),
+                onSelect: function (item) {
+                    if (!current()) return;
+                    if (seriesView !== 'season' || item.number !== chooserFocus || contextEpisode) {
+                        openSeason(item.number);
+                    }
+                    Lampa.Controller.toggle('content');
+                },
+                onBack: function () { if (current()) showFilterMenu(); }
             });
         }
 
@@ -1079,7 +1106,16 @@
         function listSearch(source, query, callback) {
             var generation = listGeneration;
             var xhr = request('/search', {source: source.id, q: query}, function (data) {
-                if (generation === listGeneration) callback(null, data.items || []);
+                if (generation !== listGeneration) return;
+                var items = data.items || [];
+                if (series) {
+                    var numbers = foundSeasons[source.id] || (foundSeasons[source.id] = {});
+                    items.forEach(function (video) {
+                        var season = videoNumbers(video).season;
+                        if (season) numbers[season] = true;
+                    });
+                }
+                callback(null, items);
             }, function (message, retryable) {
                 if (generation === listGeneration) callback({message: message, retryable: retryable});
             });
@@ -1090,9 +1126,7 @@
             });
         }
 
-        function renderSeasons() {
-            if (seriesView !== 'seasons') return;
-            var visibleSources = selectedSources();
+        function availableSeasons() {
             var seasons = {};
             (object.movie && object.movie.seasons || []).forEach(function (s) {
                 var n = Number(s.season_number);
@@ -1101,13 +1135,17 @@
             var count = parseInt(object.movie && object.movie.number_of_seasons, 10) || 0;
             for (var i = 1; i <= count; i++) seasons[i] = true;
             if (object.season > 0) seasons[object.season] = true;
-            visibleSources.forEach(function (source) {
-                (initialResults[source.id] || []).forEach(function (video) {
-                    var n = videoNumbers(video).season;
-                    if (n) seasons[n] = true;
-                });
+            if (seriesView === 'season') seasons[chooserFocus] = true;
+            selectedSources().forEach(function (source) {
+                Object.keys(foundSeasons[source.id] || {}).forEach(function (n) { seasons[n] = true; });
             });
-            var nums = Object.keys(seasons).map(Number).sort(function (a, b) { return a - b; });
+            return Object.keys(seasons).map(Number).sort(function (a, b) { return a - b; });
+        }
+
+        function renderSeasons() {
+            if (seriesView !== 'seasons') return;
+            var visibleSources = selectedSources();
+            var nums = availableSeasons();
             var focusedSeason = lastFocus && $(lastFocus).attr('data-showoff-season');
             if (focusedSeason) chooserFocus = Number(focusedSeason);
             scroll.body().empty();
@@ -1186,11 +1224,12 @@
             refreshFocus();
         }
 
-        function openSeason(n) {
+        function openSeason(n, episode) {
             cancelListRequests();
             var group = {entries: []};
             seriesView = 'season';
             chooserFocus = n;
+            contextEpisode = episode;
             scroll.body().empty();
             lastFocus = null;
             selectedSources().forEach(function (source) {
@@ -1200,7 +1239,7 @@
                     group.entries = group.entries.filter(function (entry) { return entry.source.id !== source.id; });
                     section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · Сезон ' + n + ' · Поиск…'));
                     var query = object.seriesTitle + ' ' + n + ' сезон';
-                    if (object.season === n && object.episode > 0) query += ' ' + object.episode + ' серия';
+                    if (contextEpisode > 0) query += ' ' + contextEpisode + ' серия';
                     listSearch(source, query, function (error, items) {
                         section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · Сезон ' + n));
                         if (error) {
@@ -1237,6 +1276,10 @@
                     });
                 }
                 load();
+                // Some cards contain only the episode that opened Showoff.
+                var movie = object.movie || {};
+                if (!movie.number_of_seasons && !(movie.seasons && movie.seasons.length) &&
+                        !initialResults[source.id] && !initialErrors[source.id]) loadInitial(source);
             });
             refreshFocus();
         }
@@ -1248,7 +1291,7 @@
             initFilterButton();
             scroll.minus(explorer.render().find('.explorer__files-head'));
             if (series) {
-                if (object.season > 0) openSeason(object.season);
+                if (object.season > 0) openSeason(object.season, object.episode);
                 else showInitialView('seasons');
             } else showMovies();
             return this.render();
