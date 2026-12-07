@@ -29,6 +29,11 @@
             field: {name: 'Адрес сервера Showoff', description: 'Для браузера укажите URL своего сервера. Пустое поле включает прямой режим.'}
         });
         Lampa.SettingsApi.addParam({
+            component: name,
+            param: {name: 'showoff_tv_inner_android', type: 'trigger', 'default': false},
+            field: {name: 'Встроенный плеер ТВ на Android', description: 'Включите для переключения каналов стрелками. Если эфир не запускается, выключите для системного плеера.'}
+        });
+        Lampa.SettingsApi.addParam({
             component: name, param: {name: 'showoff_vk_input', type: 'button'},
             field: {name: 'Личный токен VK Видео (по желанию)', description: 'Пустое поле включает гостевой просмотр общедоступных видео.'},
             onChange: function () {
@@ -2000,7 +2005,8 @@
     }
 
     function androidTvHls(url) {
-        return rutubeMediaUrl(url) && Lampa.Platform.is('android') && supportsAndroidTvBinary() &&
+        return rutubeMediaUrl(url) && Lampa.Platform.is('android') &&
+            Lampa.Storage.get('showoff_tv_inner_android', false) === true && supportsAndroidTvBinary() &&
             typeof window.AndroidJS.httpReq === 'function' && Lampa.Android && Lampa.Android.httpReq &&
             window.Hls && Hls.DefaultConfig && typeof Hls.DefaultConfig.loader === 'function' && Hls.isSupported();
     }
@@ -2111,7 +2117,7 @@
         var mode = external ? 'android' : 'inner';
         options.launch_player = mode;
         if (useNativeHttp) options.hls_type = 'hlsjs';
-        if (external) notifyTvFallback();
+        if (external && Lampa.Storage.get('showoff_tv_inner_android', false) === true) notifyTvFallback();
         if (player.runas) player.runas(mode);
         try {
             return withAndroidTvHls(options.url, function () { return player.iptv(options); });

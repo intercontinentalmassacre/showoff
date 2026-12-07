@@ -9,7 +9,7 @@ const source = fs.readFileSync(require.resolve('./showoff.js'), 'utf8');
 const helpers = source.slice(source.indexOf('    function rutubeMediaUrl('), source.indexOf('    function TvChannels('));
 const master = 'https://bl.rutube.ru/live.m3u8';
 
-function fixture(version = '1.12.5-552') {
+function fixture(version = '1.12.5-552', inner = true) {
     const calls = [];
     const launches = [];
     const modes = [];
@@ -23,6 +23,7 @@ function fixture(version = '1.12.5-552') {
     const Hls = {isSupported: () => true, DefaultConfig: {loader: StandardLoader}};
     const Lampa = {
         Platform: {is: name => name === 'android'},
+        Storage: {get: (name, fallback) => name === 'showoff_tv_inner_android' && inner !== null ? inner : fallback},
         Android: {httpReq(params, handlers) {calls.push({params, handlers});}},
         Noty: {show: message => notices.push(message)},
         Player: {
@@ -99,4 +100,18 @@ test('a build with no binary encoding does not retry as an integrated Android st
     api.launchTvPlayer({url:master, hls_type:'native'});
     assert.deepEqual(modes, ['android', '']);
     assert.equal(launches[0].options.hls_type, 'native');
+});
+
+test('direct Android TV defaults to system playback without disabling the server route', () => {
+    const {api, StandardLoader, launches, modes, notices} = fixture(undefined, null);
+    api.launchTvPlayer({url:master, hls_type:'native'});
+    assert.deepEqual(modes, ['android', '']);
+    assert.equal(launches[0].options.launch_player, 'android');
+    assert.equal(launches[0].options.hls_type, 'native');
+    assert.equal(launches[0].loader, StandardLoader);
+    assert.deepEqual(notices, []);
+
+    api.launchTvPlayer({url:'http://showoff.test/live/a.m3u8'});
+    assert.equal(launches[1].options.launch_player, 'inner');
+    assert.deepEqual(modes, ['android', '', 'inner', '']);
 });
