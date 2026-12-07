@@ -12,6 +12,7 @@
     var guestVersion = '?v=5.282&client_id=' + guestClient;
     var apiSetting = 'showoff_server_url';
     var noStream = 'Источник не выдал HLS или MP4. Выберите другой ролик.';
+    var rutubeTv = 'https://rutube.ru/api/v2/video/stream/tvbroadcastinfo/?tvprogramm=false&alias=all&category=1&per_page=300&page=';
 
     function serverUrl() {
         return $.trim(String(Lampa.Storage.get(apiSetting, '') || '')).replace(/\/+$/, '');
@@ -108,6 +109,7 @@
         var rutube = params.source === 'rutube';
         var searching = path === '/search';
         var listingQualities = path === '/qualities';
+        var live = path === '/play' && String(params.live) === '1';
         var selectedQuality = positiveInt(params.quality);
 
         function fail(message, retryable, code) {
@@ -133,6 +135,8 @@
             var seen = {};
             videos.forEach(function (video) {
                 if (!available(video)) return;
+                if (rutube ? video.is_livestream === true || video.stream_type === 'broadcast' :
+                        String(video.live) === '1' || video.live === true) return;
                 var id = rutube ? video.id : video.owner_id + '_' + video.id;
                 var valid = rutube ? /^[0-9a-f]{32}$/.test(id) : /^-?[1-9]\d*_[1-9]\d*$/.test(id);
                 var title = typeof video.title === 'string' ? $.trim(video.title) : '';
@@ -146,6 +150,66 @@
                 items.push(item);
             });
             d.resolve({items: items});
+        }
+
+        function channels(page, items, seen) {
+            get(rutubeTv + page, null, function (data) {
+                if (!Array.isArray(data.results)) return fail('RUTUBE вернул неверный список телеканалов.');
+                data.results.forEach(function (channel) {
+                    if (!available(channel) || channel.stream_type !== 'broadcast' || !channel.is_livestream ||
+                            channel.is_adult || channel.origin_type === 'ifrm' ||
+                            channel.common_subscription_product_codes && channel.common_subscription_product_codes.length) return;
+                    var id = channel.id;
+                    var title = typeof channel.title === 'string' ? $.trim(channel.title).replace(/\s+/g, ' ') : '';
+                    if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id) || seen[id] || !title) return;
+                    seen[id] = true;
+                    items.push({id: id, title: title, thumbnail: httpsThumbnail(channel.author && channel.author.avatar_url) ||
+                        httpsThumbnail(channel.thumbnail_url)});
+                });
+                if (data.results.length && data.has_next && page < 5) channels(page + 1, items, seen);
+                else d.resolve({items: items});
+            });
+        }
+
+        function liveUnavailable() {
+            fail('RUTUBE не открыл этот эфир для вашего подключения.', false, 'live_unavailable');
+        }
+
+        function liveDenied(response) {
+            return Boolean(response && [401, 403, 404, 410, 451].indexOf(Number(response.status)) !== -1);
+        }
+
+        function liveNetworkError() {
+            fail('Не удалось получить эфир RUTUBE. Попробуйте ещё раз.');
+        }
+
+        function openLive(data) {
+            var access = data.acl_access;
+            if (!available(data) || data.stream_type !== 'broadcast' || data.is_adult || data.has_video === false ||
+                    data.has_video === 0 || data.drm_token || access && (access.allowed === false || access.allowed === 0 ||
+                        access.allowed === '0' || access.allowed === 'false')) return liveUnavailable();
+            var streams = data.live_streams && data.live_streams.hls;
+            var urls = (Array.isArray(streams) ? streams : []).map(function (entry) {
+                return entry && entry.is_video !== false && entry.url;
+            }).filter(function (url, i, all) {
+                return httpUrl(url) && /^https:\/\/(?:[a-z0-9-]+\.)+(?:rutube\.ru|rtbcdn\.ru)(?::443)?\/[^?#]+\.m3u8(?:[?#]|$)/i.test(url) &&
+                    all.indexOf(url) === i;
+            });
+            var temporarilyUnavailable = false;
+
+            function next() {
+                var url = urls.shift();
+                if (!url) return temporarilyUnavailable ? liveNetworkError() : liveUnavailable();
+                get(url, null, function (manifest) {
+                    if (!/^\s*#EXTM3U/.test(manifest) ||
+                            /^#EXT-X-(?:SESSION-)?KEY:.*(?:METHOD=SAMPLE-AES|KEYFORMAT="(?!identity"))/im.test(manifest)) return next();
+                    d.resolve({url: url, hls_type: 'native'});
+                }, 'text', function (response) {
+                    if (!liveDenied(response)) temporarilyUnavailable = true;
+                    next();
+                });
+            }
+            next();
         }
 
         function stream(value, nativePlayer) {
@@ -340,6 +404,16 @@
             });
         }
 
+        if (path === '/channels' || live) {
+            if (!rutube) fail('Телеканалы доступны только для RUTUBE.', false);
+            else if (!live) channels(1, [], {});
+            else if (typeof params.id !== 'string' || !/^[0-9a-f]{32}$/.test(params.id)) fail('Некорректный ID телеканала.', false);
+            else get('https://rutube.ru/api/play/options/' + params.id + '/?format=json', null, openLive, 'json', function (response) {
+                if (liveDenied(response)) liveUnavailable();
+                else liveNetworkError();
+            });
+            return xhr;
+        }
         if (path === '/play' && params.quality && params.quality !== 'auto' && !selectedQuality) {
             fail('Некорректное качество.');
             return xhr;
@@ -424,6 +498,187 @@
         return name ? label + ' · ' + name : label;
     }
 
+    var titleSeparator = /[^a-zа-яё0-9\u00c0-\u024f]+/g;
+    try { titleSeparator = new RegExp('[^\\p{L}\\p{N}]+', 'gu'); } catch (_) {}
+
+    function seriesTitleWords(value) {
+        var text = value.toLowerCase();
+        if (typeof text.normalize === 'function') {
+            text = text.normalize('NFKD').replace(/([a-z])[\u0300-\u036f]+/g, '$1').normalize('NFC');
+        }
+        return text.replace(/ё/g, 'е').replace(/эй/g, 'ей').replace(/['’ʼ]/g, '').replace(titleSeparator, ' ').trim();
+    }
+
+    function cardTitles(object, locales) {
+        var card = object.movie || object.card || {};
+        var titles = [];
+        var seen = Object.create(null);
+
+        function add(title) {
+            if (typeof title !== 'string' || !title.trim()) return;
+            var clean = title.trim();
+            var key = seriesTitleWords(clean);
+            if (key && !seen[key]) {
+                seen[key] = true;
+                titles.push(clean);
+            }
+        }
+
+        [object.seriesTitle, card.name, card.title, card.original_name, card.original_title].forEach(add);
+        if (!titles.length) add(object.search || object.title);
+        [card.alternative_titles, card.alternativeTitles, card.alternative_names, card.aliases, card.translations]
+            .forEach(function (value) {
+                var rows = Array.isArray(value) ? value : value && (value.results || value.titles || value.translations);
+                if (!Array.isArray(rows)) return;
+                rows.forEach(function (entry) {
+                    if (!entry) return;
+                    if (locales && ![entry.iso_3166_1, entry.iso_639_1].some(function (locale) {
+                        return typeof locale === 'string' && locales.indexOf(locale.toUpperCase()) !== -1;
+                    })) return;
+                    if (typeof entry === 'string') add(entry);
+                    else {
+                        add(entry.name || entry.title);
+                        if (entry.data) add(entry.data.name || entry.data.title);
+                    }
+                });
+            });
+        return titles;
+    }
+
+    function seriesPhrase(words, phrase) {
+        return (' ' + words + ' ').indexOf(' ' + phrase + ' ');
+    }
+
+    function shortVideoLimit(runtimes) {
+        var minutes = [].concat(runtimes || []).map(Number).filter(function (value) {
+            return isFinite(value) && value > 0;
+        });
+        return minutes.length ? Math.min.apply(null, minutes) * 60 / 3 : 0;
+    }
+
+    function episodeUploadPart(video, shortLimit, numbers) {
+        if (!(numbers || videoNumbers(video)).episode) return false;
+        var title = String(video.title || '');
+        var duration = Number(video.duration);
+        var separated = title.split(/[|／/]/).slice(1).some(function (section) {
+            var label = seriesTitleWords(section);
+            if (!/^((?:часть|part) [1-9]\d{0,2}|[1-9]\d{0,2} (?:часть|part))(?: (?:из|of) \d+)?(?: \d{3,4}p| 4k)?$/
+                .test(label)) return false;
+            return /(?:^| )(?:часть|из|of)(?: |$)/.test(label) || shortLimit > 0 && duration > 0;
+        });
+        // A sufficiently long upload may be an episode whose actual name is “Part 1”.
+        if (separated && (!shortLimit || !duration || duration < shortLimit * 2)) return true;
+        return duration > 0 && duration < shortLimit &&
+            /(?:^| )(?:\d+ (?:часть|part)|(?:часть|part) \d+)(?: |$)/.test(seriesTitleWords(title));
+    }
+
+    function prepareTitleMatcher(object) {
+        var names = cardTitles(object);
+        var card = object.movie || object.card || {};
+        var film = object.series === false;
+        var main = [object.seriesTitle, card.name, card.title, card.original_name, card.original_title]
+            .filter(function (name) { return typeof name === 'string' && name.trim(); });
+        var mainWords = main.map(seriesTitleWords);
+        var subtitles = main.map(function (name) {
+            var split = /[:：]\s*(.+)$/.exec(name);
+            return split ? seriesTitleWords(split[1]) : '';
+        }).filter(function (part) { return part.indexOf(' ') !== -1; });
+        var prefixes = main.map(function (name) {
+            return seriesTitleWords(name.split(/[:：]/)[0]);
+        });
+        var shortNames = film ? [] : subtitles.slice();
+        if (!film && mainWords.some(function (name) { return name === 'клан сопрано' || name === 'the sopranos'; })) {
+            shortNames.push('сопрано', 'sopranos');
+        }
+        var aliases = names.map(seriesTitleWords).filter(function (alias) {
+            if (mainWords.indexOf(alias) !== -1) return true;
+            return !mainWords.some(function (name, i) {
+                return name !== alias && seriesPhrase(name, alias) !== -1 &&
+                    (prefixes[i] === alias || alias.indexOf(' ') === -1);
+            });
+        }).concat(shortNames);
+        var editorial = new RegExp('(?:^| )(?:' + [
+            'разбор(?:а|ы|ом|ов)?', 'обзор(?:а|ы|ом|ов)?', 'анализ(?:а|ы|ом|ов)?', 'реакци(?:я|и|ю|ей|й)',
+            'рекап(?:а|ы|ом|ов)?', 'пересказ(?:а|ы|ом|ов)?', 'объяснение', 'концовк[аеуи]', 'подборк[аеуи]',
+            'саундтрек', 'нарезк[аеуи]', 'момент(?:а|ы|ов)?', 'ключевой эпизод', 'интересные факты',
+            'чего вы не знали', 'чем закончился', 'топ [0-9]+', 'трейлер(?:а|ы|ом|ов)?', 'тизер', 'фрагмент(?:а|ы|ов)?',
+            'reviews?', 'reactions?', 'recaps?', 'breakdowns?', 'explained', 'analysis', 'soundtrack', 'edit',
+            'trailers?', 'teaser', 'clips?', 'прямой эфир', 'прямом эфире', 'livestream', 'live stream', 'live broadcast'
+        ].join('|') + ')(?: |$)');
+        var metadata = /^(?:(?:19\d{2}|20\d{2}|\d{3,4}p|4k|hd|hdr|uhd|fullhd|фильм|сериал|телесериал|шоу|кино|мультсериал|movie|series|full|tv|all episodes|все серии)\s*)*$/;
+        var sequel = /^(?:(?:часть|part|chapter|глава) )?(?:(?:[2-9][0-9]{0,2}|1[0-9]{1,2})|ii|iii|iv|v|vi|vii|viii|ix|x|two|three|four|five)(?: |$)/;
+        var episodeStart = /^(?:(?:19\d{2}|20\d{2}) )?(?:s\s*\d+\s*e\s*\d+|\d+x\d+|(?:сезон|сери[яи]|season|episode) +\d+|\d+ +(?:сезон|сери[яи]|season|episode))(?: |$)/;
+        var cardYear = String(card.release_date || '').slice(0, 4);
+        var shortLimit = shortVideoLimit(film ? card.runtime : card.episode_run_time);
+
+        function filmSuffix(after) {
+            var tail = after.replace(/^(?:(?:часть|part) )?1(?: |$)/, '');
+            var translated = aliases.find(function (alias) { return seriesPhrase(tail, alias) === 0; });
+            if (translated) tail = tail.slice(translated.length).trim();
+            var year = /^(?:(?:фильм|movie) )?((?:19|20)\d{2})(?: |$)/.exec(tail);
+            if (year) return !cardYear || year[1] === cardYear;
+            return metadata.test(tail) ||
+                /^(?:в хорошем качестве|полная версия|озвучка|дубляж|4к|4k|hd|full hd|uhd|(?:360|480|720|1080|1440|2160)p?)(?: |$)/.test(tail);
+        }
+
+        return function (video) {
+            if (!video || typeof video.title !== 'string') return false;
+            var raw = video.title.replace(/[#＃](?![0-9])([^\s#＃|/]+)/g, function (_, tag) {
+                return editorial.test(seriesTitleWords(tag)) ? ' ' + tag : ' ';
+            });
+            var title = seriesTitleWords(raw);
+            var sections = raw.split(/[|／/]|\s+[—–-]+\s+/);
+            var numbers = episodeParts({title: raw, season: video.season, episode: video.episode});
+            var duration = Number(video.duration);
+            var splitEpisode = !film && episodeUploadPart(video, shortLimit, numbers);
+            if (duration > 0 && duration < shortLimit && !splitEpisode) return false;
+            var year = /[(\[](?:(?:фильм|movie)[, ]+)?((?:19|20)\d{2})[)\]]/i.exec(raw);
+            if (film && cardYear && year && cardYear !== year[1]) return false;
+            if (film && aliases.some(function (alias) {
+                return seriesPhrase(title, alias) === 0 && sequel.test(title.slice(alias.length).trim());
+            })) return false;
+
+            return aliases.some(function (alias) {
+                var index = seriesPhrase(title, alias);
+                if (index < 0) return false;
+                var before = title.slice(0, index).trim();
+                var after = title.slice(index + alias.length).trim();
+                var reduced = raw.replace(/«([^»]*)»|“([^”]*)”|‘([^’]*)’|"([^"]*)"/g, function (quote, a, b, c, d) {
+                    var words = seriesTitleWords(a || b || c || d || '');
+                    return words && (seriesPhrase(alias, words) >= 0 || seriesPhrase(words, alias) >= 0) ? quote : ' ';
+                });
+                var context = seriesTitleWords(reduced);
+                var position = seriesPhrase(context, alias);
+                var left = position < 0 ? context : context.slice(0, position).trim();
+                var right = position < 0 ? '' : context.slice(position + alias.length).trim();
+                if (editorial.test(left + ' ' + right) || /(?:^| )(?:почему|why|как снимали|how they made)(?: |$)/.test(left)) {
+                    return false;
+                }
+                if (/(?:^| )прямой эфир телеканал[а-я]*(?: |$)/.test(title)) return false;
+                if (film && (sequel.test(after) || !filmSuffix(after) || !metadata.test(before) && !aliases.some(function (other) {
+                    return seriesPhrase(before, other) !== -1;
+                }))) return false;
+
+                var firstTitle = sections.findIndex(function (section) {
+                    return seriesPhrase(seriesTitleWords(section), alias) !== -1;
+                });
+                if (firstTitle > 0 && sections.slice(0, firstTitle).some(function (section) {
+                    var parts = episodeParts({title: section});
+                    var remainder = seriesTitleWords(parts.remaining);
+                    return (film || parts.season || parts.episode) && !metadata.test(remainder) &&
+                        !aliases.some(function (other) { return seriesPhrase(remainder, other) !== -1; });
+                })) return false;
+
+                if (alias.indexOf(' ') !== -1 && shortNames.indexOf(alias) === -1) return true;
+                var leading = episodeParts({title: before});
+                var lead = seriesTitleWords(leading.remaining);
+                var sectionTitle = firstTitle >= 0 && seriesTitleWords(sections[firstTitle]) === alias;
+                return metadata.test(lead) && (metadata.test(after) || !film && (numbers.episode || numbers.season) &&
+                    (sectionTitle || episodeStart.test(after) || leading.season || leading.episode));
+            });
+        };
+    }
+
     var watchedStorage = 'showoff_watched';
     var nativeWatch;
     var playbackObserved = false;
@@ -463,6 +718,18 @@
 
     function reachedEnd(time, duration) {
         return isFinite(time) && isFinite(duration) && duration > 0 && time / duration >= 0.9;
+    }
+
+    function nextUnwatchedEpisode(entries, saved, seen) {
+        return entries.filter(function (entry) {
+            if (entry.part || !entry.season || !entry.number) return false;
+            if (entry.season < saved.season || entry.season === saved.season && entry.number <= saved.episode) return false;
+            if (entry.source.id === saved.source && String(entry.video.id) === saved.id) return false;
+            return !seen(entry);
+        }).sort(function (a, b) {
+            return a.season - b.season || a.number - b.number ||
+                Number(b.source.id === saved.source) - Number(a.source.id === saved.source);
+        })[0];
     }
 
     function observePlayback() {
@@ -516,12 +783,40 @@
         });
     }
 
+    function providerRequest(path, params, done, failed) {
+        var server = direct ? serverUrl() : base;
+        var xhr = direct && !server ? directRequest(path, params) :
+            $.ajax({url: server + path, data: params, dataType: 'json', timeout: 30000});
+        xhr.done(function (data) {
+            if (data.path) data.url = server + data.path;
+            done(data);
+        }).fail(function (response, reason) {
+            if (reason === 'abort') return;
+            var detail = response.responseJSON;
+            failed(detail && detail.error || 'Сервер Showoff недоступен. Проверьте подключение.',
+                !detail || detail.retryable !== false, detail && detail.code);
+        });
+        return xhr;
+    }
+
     function ResultList(object) {
+        var matchesTitle = prepareTitleMatcher(object);
+        var queryNames = cardTitles(object, ['RU', 'EN', 'US', 'GB', 'CA', 'AU', 'NZ']);
+        var episodeShortLimit = shortVideoLimit((object.movie || object.card || {}).episode_run_time);
+        var searchTitle = object.seriesTitle || queryNames[0] || object.search;
+        var alternateTitle = queryNames.filter(function (name) {
+            return queryKey(name) !== queryKey(searchTitle);
+        }).sort(function (a, b) {
+            var russian = /[а-яё]/i.test(searchTitle);
+            return Number(/[а-яё]/i.test(a) === russian) - Number(/[а-яё]/i.test(b) === russian);
+        })[0];
         var screen = this;
         var explorer = new Lampa.Explorer(object);
         var scroll = new Lampa.Scroll({mask: true, over: true});
         var pending = [];
         var lastFocus;
+        var programmaticFocus = false;
+        var autoResumeFocus = true;
         var playRequest;
         var qualityRequest;
         var closed = false;
@@ -538,6 +833,7 @@
         var seasonGroup;
         var resumeButton;
         var resumeEntry;
+        var resumeResults;
         var viewProfile;
 
         function seriesKey() {
@@ -549,11 +845,13 @@
         }
 
         function savedResume() {
-            return resumeEntries(resumeStorage(watchedProfile()))[seriesKey()];
+            var saved = resumeEntries(resumeStorage(watchedProfile()))[seriesKey()];
+            if (saved && saved.id && (!matchesTitle(saved) || episodeUploadPart(saved, episodeShortLimit))) return null;
+            return saved;
         }
 
         function resumePoint(entry, profile) {
-            if (!series || !entry || !entry.video || !entry.source || !entry.video.id) return null;
+            if (!series || !entry || entry.part || !entry.video || !entry.source || !entry.video.id) return null;
             var key = seriesKey();
             if (!key) return null;
             var season = positiveInt(entry.season);
@@ -623,22 +921,13 @@
         }
 
         function request(path, params, done, failed) {
-            var server = direct ? serverUrl() : base;
-            var xhr = direct && !server ? directRequest(path, params) :
-                $.ajax({url: server + path, data: params, dataType: 'json', timeout: 30000});
+            var xhr = providerRequest(path, params, function (data) {
+                if (!closed) done(data);
+            }, function (message, retryable, code) {
+                if (!closed) failed(message, retryable, code);
+            });
             pending.push(xhr);
-            xhr.done(function (data) {
-                if (!closed) {
-                    if (data.path) data.url = server + data.path;
-                    done(data);
-                }
-            }).fail(function (response, reason) {
-                if (!closed && reason !== 'abort') {
-                    var detail = response.responseJSON;
-                    failed(detail && detail.error || 'Сервер Showoff недоступен. Проверьте подключение.',
-                        !detail || detail.retryable !== false, detail && detail.code);
-                }
-            }).always(function () {
+            xhr.always(function () {
                 var index = pending.indexOf(xhr);
                 if (index >= 0) pending.splice(index, 1);
             });
@@ -742,7 +1031,9 @@
             var list = scroll.render();
             Lampa.Controller.collectionSet(list);
             var focus = lastFocus && $.contains(list[0], lastFocus) ? lastFocus : false;
-            Lampa.Controller.collectionFocus(focus, list);
+            programmaticFocus = true;
+            try { Lampa.Controller.collectionFocus(focus, list); }
+            finally { programmaticFocus = false; }
         }
 
         function refreshFocus() {
@@ -755,6 +1046,7 @@
             item.find('.torrent-item__title').text(title);
             item.find('.torrent-item__details').text(details);
             item.on('hover:focus', function () {
+                if (!programmaticFocus) autoResumeFocus = false;
                 lastFocus = this;
                 scroll.update(item, true);
             }).on('hover:enter', enter);
@@ -767,9 +1059,16 @@
             return minutes ? minutes + ' мин' : Math.floor(seconds) + ' с';
         }
 
+        function episodeEntry(source, video, group, numbers) {
+            numbers = numbers || videoNumbers(video);
+            var part = series && episodeUploadPart(video, episodeShortLimit, numbers);
+            return {source: source, video: video, season: numbers.season, part: part, group: group || null,
+                number: part || numbers.end ? null : numbers.episode};
+        }
+
         function watchKey(episode) {
             if (!series || !episode) return;
-            if (episode.season && episode.number) {
+            if (!episode.part && episode.season && episode.number) {
                 var card = object.movie || {};
                 var show = card.id ? [card.source || object.source || 'tmdb', card.id] :
                     $.trim(String(object.seriesTitle || object.search || '')).toLowerCase();
@@ -790,31 +1089,108 @@
             update(watched(key));
         }
 
+        function searchResumeSeason(group, n, visibleSources) {
+            var lookup = group.lookups[n] = {pending: visibleSources.length, results: {}, entries: []};
+            visibleSources.forEach(function (source) {
+                searchByTitle(source, n, 0, function (error, items) {
+                    lookup.results[source.id] = {error: error, items: items};
+                    lookup.failed = lookup.failed || Boolean(error);
+                    seasonVideos(source, n, items).forEach(function (video) {
+                        var entry = episodeEntry(source, video);
+                        if (entry.season === n && entry.number) lookup.entries.push(entry);
+                    });
+                    lookup.pending--;
+                    refreshResume();
+                    refreshFocus();
+                });
+            });
+            return lookup;
+        }
+
+        function resumeAfterWatched(saved, visibleSources) {
+            var searching = {status: 'Ищем следующую серию…'};
+            if (!saved.season || !saved.episode || !seasonGroup) {
+                return {status: 'Следующая серия не определена', details: 'Номер просмотренной серии неизвестен.'};
+            }
+            function seen(entry) { return watched(watchKey(entry)); }
+            var group = seasonGroup;
+            if (visibleSources.some(function (source) { return group.searching[source.id]; })) return searching;
+            if (!contextEpisode) {
+                var next = nextUnwatchedEpisode(group.entries, saved, seen);
+                if (next) return {entry: next};
+                if (visibleSources.some(function (source) { return group.failures[source.id]; })) {
+                    return {status: 'Не удалось проверить следующие серии', details: 'Повторите поиск сезона.'};
+                }
+            }
+            if (visibleSources.some(function (source) { return initialLoading[source.id]; })) return searching;
+            var seasons = availableSeasons().filter(function (season) {
+                return contextEpisode ? season >= saved.season : season > saved.season;
+            });
+            for (var i = 0; i < seasons.length; i++) {
+                var n = seasons[i];
+                var lookup = group.lookups[n] || searchResumeSeason(group, n, visibleSources);
+                if (lookup.pending) return searching;
+                var entry = nextUnwatchedEpisode(lookup.entries, saved, seen);
+                if (entry) return {entry: entry, results: lookup.results};
+                if (lookup.failed) return {status: 'Не удалось проверить сезон ' + n, details: 'Откройте сезон, чтобы повторить поиск.'};
+            }
+            return {status: 'Следующая серия не найдена', details: 'В результатах поиска по выбранным источникам.'};
+        }
+
+        function startResume() {
+            var entry = resumeEntry;
+            if (!entry || !current() || playRequest) return;
+            var item = resumeButton;
+            if (resumeResults) {
+                openSeason(entry.season, 0, resumeResults);
+                var match = seasonGroup.entries.find(function (result) {
+                    return result.source.id === entry.source.id && String(result.video.id) === String(entry.video.id);
+                });
+                if (!match) return;
+                entry = match;
+                item = entry.item;
+                lastFocus = item[0];
+                refreshFocus();
+            }
+            play(entry.source, entry.video, item, null, entry);
+        }
+
         function refreshResume() {
             var saved = savedResume();
             var season = seriesView === 'season' ? chooserFocus : 0;
             var show = seriesView !== 'seasons' && saved && saved.id && saved.season === season &&
                 (!contextEpisode || contextEpisode === saved.episode);
-            var source = show && selectedSources().filter(function (s) { return s.id === saved.source; })[0];
+            var visibleSources = selectedSources();
+            var source = show && visibleSources.filter(function (s) { return s.id === saved.source; })[0];
             var match = show && seasonGroup && seasonGroup.entries.filter(function (entry) {
                 return entry.number === saved.episode && (!source || entry.source.id === source.id && String(entry.video.id) === saved.id);
             })[0];
-            if (!source && !match) {
+            var savedEntry = show && {source: source || {id: saved.source}, video: {id: saved.id, title: saved.title}, season: season,
+                number: saved.episode, label: saved.title, group: seasonGroup};
+            var next = savedEntry && watched(watchKey(savedEntry)) ? resumeAfterWatched(saved, visibleSources) : null;
+            if (!next && !source && !match) {
                 if (resumeButton) resumeButton.remove();
-                resumeButton = resumeEntry = null;
+                resumeButton = resumeEntry = resumeResults = null;
                 return;
             }
             if (!resumeButton || !$.contains(scroll.body()[0], resumeButton[0])) {
-                resumeButton = row('', '', function () {
-                    if (resumeEntry) play(resumeEntry.source, resumeEntry.video, resumeButton, null, resumeEntry);
-                }).addClass('showoff-resume');
+                resumeButton = row('', '', startResume).addClass('showoff-resume');
                 scroll.body().prepend(resumeButton);
             }
-            resumeEntry = match || {source: source, video: {id: saved.id, title: saved.title}, season: season,
-                number: saved.episode, label: saved.title, item: resumeButton, group: seasonGroup};
+            resumeEntry = next ? next.entry : match || savedEntry;
+            resumeResults = next && next.results;
+            resumeButton.toggleClass('selector', Boolean(resumeEntry));
+            if (!resumeEntry) {
+                if (lastFocus === resumeButton[0]) lastFocus = null;
+                resumeButton.find('.torrent-item__title').text(next.status);
+                resumeButton.find('.torrent-item__details').text(next.details || '');
+                return;
+            }
+            if (!resumeEntry.item && !resumeResults) resumeEntry.item = resumeButton;
+            if (autoResumeFocus || !lastFocus) lastFocus = resumeButton[0];
             var location = [];
-            if (season) location.push('сезон ' + season);
-            if (saved.episode) location.push('серия ' + saved.episode);
+            if (resumeEntry.season) location.push('сезон ' + resumeEntry.season);
+            if (resumeEntry.number) location.push('серия ' + resumeEntry.number);
             resumeButton.find('.torrent-item__title').text('Продолжить' + (location.length ? ' · ' + location.join(', ') : ''));
             resumeButton.find('.torrent-item__details').text(resumeEntry.source.name + ' · ' + resumeEntry.video.title);
         }
@@ -822,6 +1198,7 @@
         function refreshWatched(event) {
             if (event.name === resumeStorage(watchedProfile())) {
                 refreshResume();
+                refreshFocus();
                 return;
             }
             if (event.name === 'account' && viewProfile !== watchedProfile() && current()) openSavedSeries();
@@ -830,13 +1207,15 @@
                 var item = $(this);
                 item.data('showoff-watch-update')(watched(item.attr('data-showoff-watch')));
             });
+            refreshResume();
+            refreshFocus();
         }
 
         function episodeChoices(episode) {
-            if (!episode || !episode.group || !episode.season || !episode.number) return [];
+            if (!episode || episode.part || !episode.group || !episode.season || !episode.number) return [];
             var choices = {};
             episode.group.entries.forEach(function (entry) {
-                if (entry.season !== episode.season || !entry.number) return;
+                if (entry.part || entry.season !== episode.season || !entry.number) return;
                 var videos = choices[entry.number] || (choices[entry.number] = []);
                 if (videos.some(function (video) {
                     return video.source.id === entry.source.id && video.video.id === entry.video.id;
@@ -1118,7 +1497,7 @@
 
         function search(source, section) {
             section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · Поиск…'));
-            listSearch(source, object.search, function (error, items) {
+            searchByTitle(source, 0, 0, function (error, items) {
                 if (error) {
                     section.empty();
                     var retry = row(source.name, error.message + (error.retryable ? ' Нажмите, чтобы повторить.' : ''), function () {
@@ -1225,13 +1604,14 @@
             if (video.author) info.push(video.author);
             if (video.duration > 0) info.push(duration(video.duration));
             var numbers = videoNumbers(video);
+            var episode = episodeEntry(source, video, group, numbers);
             var label = series ? episodeLabel(video, object.seriesTitle, numbers) : video.title;
             var item = row(label, info.join(' · '), function () {
                 cancelQuality();
                 play(source, video, item, null, episode);
             }).addClass('showoff-video');
-            var episode = {source: source, video: video, season: numbers.season, number: numbers.end ? null : numbers.episode,
-                group: group || null, item: item, label: label};
+            episode.item = item;
+            episode.label = label;
             if (group && episode.season && episode.number) group.entries.push(episode);
             var copy = $('<div class="showoff-copy"></div>').append(item.children()).appendTo(item);
             if (label !== video.title) $('<div class="showoff-original"></div>').text(video.title).insertAfter(copy.children().first());
@@ -1255,7 +1635,7 @@
                 showChoices(label, [{title: 'Качество видео', run: function () { chooseQuality(episode, options); }}].concat(choices));
             }
             item.on('hover:long', actions);
-            options.on('hover:focus', function () { lastFocus = this; scroll.update(line, true); }).on('hover:enter', actions);
+            options.on('hover:focus', function () { if (!programmaticFocus) autoResumeFocus = false; lastFocus = this; scroll.update(line, true); }).on('hover:enter', actions);
             return line;
         }
 
@@ -1263,7 +1643,7 @@
             var generation = listGeneration;
             var xhr = request('/search', {source: source.id, q: query}, function (data) {
                 if (generation !== listGeneration) return;
-                var items = data.items || [];
+                var items = (data.items || []).filter(matchesTitle);
                 if (series) {
                     var numbers = foundSeasons[source.id] || (foundSeasons[source.id] = {});
                     items.forEach(function (video) {
@@ -1279,6 +1659,33 @@
             xhr.always(function () {
                 var index = listRequests.indexOf(xhr);
                 if (index >= 0) listRequests.splice(index, 1);
+            });
+        }
+
+        function queryKey(title) {
+            return String(title || '').toLowerCase().replace(/[\s.,:;!?'"«»()–—_-]+/g, '');
+        }
+
+        function searchByTitle(source, season, episode, callback) {
+            var suffix = season ? ' ' + season + ' сезон' : '';
+            if (episode) suffix += ' ' + episode + ' серия';
+            listSearch(source, searchTitle + suffix, function (error, items) {
+                if (error || !alternateTitle || items.some(function (video) {
+                    if (!season) return true;
+                    var numbers = videoNumbers(video);
+                    return numbers.season === season && (!episode || numbers.episode === episode) &&
+                        !episodeUploadPart(video, episodeShortLimit, numbers);
+                })) return callback(error, items);
+                listSearch(source, alternateTitle + suffix, function (otherError, others) {
+                    if (otherError) return callback(items.length ? null : otherError, items);
+                    var seen = Object.create(null);
+                    var merged = items.concat(others).filter(function (video) {
+                        if (seen[video.id]) return false;
+                        seen[video.id] = true;
+                        return true;
+                    });
+                    callback(null, merged);
+                });
             });
         }
 
@@ -1340,7 +1747,11 @@
 
         function renderInitialView() {
             if (seriesView === 'unknown') renderUnknown();
-            else renderSeasons();
+            else if (seriesView === 'seasons') renderSeasons();
+            else {
+                refreshResume();
+                refreshFocus();
+            }
         }
 
         function showInitialView(view) {
@@ -1348,7 +1759,7 @@
             seriesView = view;
             seasonGroup = null;
             contextEpisode = 0;
-            resumeButton = resumeEntry = null;
+            resumeButton = resumeEntry = resumeResults = null;
             lastFocus = null;
             selectedSources().forEach(function (source) {
                 if (!initialResults[source.id] && !initialErrors[source.id]) loadInitial(source);
@@ -1360,7 +1771,7 @@
             initialLoading[source.id] = true;
             delete initialErrors[source.id];
             renderInitialView();
-            listSearch(source, object.seriesTitle, function (error, items) {
+            searchByTitle(source, 0, 0, function (error, items) {
                 initialLoading[source.id] = false;
                 if (error) initialErrors[source.id] = error;
                 else initialResults[source.id] = items;
@@ -1371,7 +1782,7 @@
         function renderUnknown() {
             scroll.body().empty();
             refreshResume();
-            var empty = !resumeEntry;
+            var empty = !resumeButton;
             selectedSources().forEach(function (source) {
                 var items = (initialResults[source.id] || []).filter(function (v) { return !videoNumbers(v).season; });
                 appendInitialStatus(source);
@@ -1384,62 +1795,72 @@
             refreshFocus();
         }
 
-        function openSeason(n, episode) {
+        function seasonVideos(source, n, items) {
+            var previouslyFound = (initialResults[source.id] || []).filter(function (video) {
+                return videoNumbers(video).season === n;
+            });
+            var seen = {};
+            return previouslyFound.concat(items || []).filter(function (video) {
+                var numbers = videoNumbers(video);
+                if (numbers.season && numbers.season !== n || seen[video.id]) return false;
+                seen[video.id] = true;
+                return true;
+            }).sort(function (a, b) {
+                var x = videoNumbers(a), y = videoNumbers(b);
+                var ax = x.season === n ? 0 : 1, by = y.season === n ? 0 : 1;
+                return ax - by || (x.episode || Infinity) - (y.episode || Infinity);
+            });
+        }
+
+        function openSeason(n, episode, results) {
             cancelListRequests();
-            var group = {season: n, entries: []};
+            var visibleSources = selectedSources();
+            var group = {season: n, entries: [], searching: {}, failures: {}, lookups: {}};
+            visibleSources.forEach(function (source) { group.searching[source.id] = true; });
             seasonGroup = group;
             seriesView = 'season';
+            autoResumeFocus = true;
             chooserFocus = n;
             contextEpisode = episode;
             scroll.body().empty();
             lastFocus = null;
             rememberSeason(n);
             refreshResume();
-            selectedSources().forEach(function (source) {
+            visibleSources.forEach(function (source) {
                 var section = $('<div></div>');
                 scroll.append(section);
                 function load() {
+                    group.searching[source.id] = true;
                     group.entries = group.entries.filter(function (entry) { return entry.source.id !== source.id; });
                     section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · Сезон ' + n + ' · Поиск…'));
-                    var query = object.seriesTitle + ' ' + n + ' сезон';
-                    if (contextEpisode > 0) query += ' ' + contextEpisode + ' серия';
-                    listSearch(source, query, function (error, items) {
-                        section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · Сезон ' + n));
-                        if (error) {
-                            var retry = row(source.name, error.message + (error.retryable ? ' Нажмите, чтобы повторить.' : ''), load);
-                            if (!error.retryable) retry.removeClass('selector');
-                            section.append(retry);
-                        }
-                        var previouslyFound = (initialResults[source.id] || []).filter(function (video) {
-                            return videoNumbers(video).season === n;
-                        });
-                        var merged = previouslyFound.concat(items || []);
-                        var seen = {};
-                        merged = merged.filter(function (video) {
-                            var numbers = videoNumbers(video);
-                            if (numbers.season && numbers.season !== n || seen[video.id]) return false;
-                            seen[video.id] = true;
-                            return true;
-                        });
-                        merged.sort(function (a, b) {
-                            var x = videoNumbers(a), y = videoNumbers(b);
-                            var ax = x.season === n ? 0 : 1, by = y.season === n ? 0 : 1;
-                            return ax - by || (x.episode || Infinity) - (y.episode || Infinity);
-                        });
-                        var unknownHead = false;
-                        merged.forEach(function (video) {
-                            if (!videoNumbers(video).season && !unknownHead) {
-                                unknownHead = true;
-                                section.append($('<div class="settings-param-title"></div>').text('Без указанного сезона'));
-                            }
-                            section.append(videoRow(source, video, group));
-                        });
-                        if (!merged.length && !error) section.append(row('Ничего не найдено', 'Повторить поиск', load));
-                        refreshResume();
-                        refreshFocus();
-                    });
+                    refreshResume();
+                    searchByTitle(source, n, contextEpisode, render);
                 }
-                load();
+                function render(error, items) {
+                    group.searching[source.id] = false;
+                    group.failures[source.id] = Boolean(error);
+                    section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · Сезон ' + n));
+                    if (error) {
+                        var retry = row(source.name, error.message + (error.retryable ? ' Нажмите, чтобы повторить.' : ''), load);
+                        if (!error.retryable) retry.removeClass('selector');
+                        section.append(retry);
+                    }
+                    var merged = seasonVideos(source, n, items);
+                    var unknownHead = false;
+                    merged.forEach(function (video) {
+                        if (!videoNumbers(video).season && !unknownHead) {
+                            unknownHead = true;
+                            section.append($('<div class="settings-param-title"></div>').text('Без указанного сезона'));
+                        }
+                        section.append(videoRow(source, video, group));
+                    });
+                    if (!merged.length && !error) section.append(row('Ничего не найдено', 'Повторить поиск', load));
+                    refreshResume();
+                    refreshFocus();
+                }
+                var result = results && results[source.id];
+                if (result) render(result.error, result.items);
+                else load();
                 // Some cards contain only the episode that opened Showoff.
                 var movie = object.movie || {};
                 if (!movie.number_of_seasons && !(movie.seasons && movie.seasons.length) &&
@@ -1510,10 +1931,179 @@
         };
     }
 
+    var tvTitle = 'ТВ RUTUBE';
+
+    function TvChannels() {
+        var screen = this;
+        var scroll = new Lampa.Scroll({mask: true, over: true});
+        var catalog, stream, channels, last, filter = '', closed = false;
+
+        function active() {
+            var activity = Lampa.Activity.active();
+            return !closed && activity && activity.activity === screen.activity;
+        }
+
+        function focus() {
+            Lampa.Controller.collectionSet(scroll.render());
+            Lampa.Controller.collectionFocus(last, scroll.render());
+        }
+
+        function action(title, enter) {
+            var button = $('<div class="torrent-item selector"><div class="torrent-item__title"></div></div>');
+            button.find('.torrent-item__title').text(title);
+            button.on('hover:enter', enter).on('hover:focus', function () {
+                last = this;
+                scroll.update(button, true);
+            });
+            scroll.append(button);
+            return button;
+        }
+
+        function cancelStream() {
+            if (stream) stream.abort();
+            stream = null;
+        }
+
+        function play(channel) {
+            cancelStream();
+            screen.activity.loader(true);
+            stream = providerRequest('/play', {source: 'rutube', id: channel.id, live: 1}, function (data) {
+                screen.activity.loader(false);
+                if (!active()) return;
+                // Lampa renders the IPTV channel name in an HTML template.
+                var name = String(channel.title).replace(/</g, '＜');
+                var item = {name: name, logo: channel.thumbnail, group: 'RUTUBE', url: data.url};
+                Lampa.Player.iptv({title: name, url: data.url, hls_type: data.hls_type, position: 0, total: 1,
+                    onGetChannel: function () { return item; },
+                    onGetProgram: function (channel, position, container) { container.text('Телепрограмма недоступна'); }});
+            }, function (message) {
+                screen.activity.loader(false);
+                if (active()) Lampa.Noty.show(message);
+            });
+        }
+
+        function draw() {
+            scroll.clear();
+            last = null;
+            action(filter ? 'Поиск · ' + filter : 'Найти канал', function () {
+                Lampa.Input.edit({title: 'Найти канал', value: filter, free: true, nosave: true}, function (value) {
+                    if (!active()) return;
+                    filter = $.trim(value || '');
+                    draw();
+                    Lampa.Controller.toggle('content');
+                });
+            });
+            var shown = channels.filter(function (channel) {
+                return channel.title.toLowerCase().indexOf(filter.toLowerCase()) !== -1;
+            });
+            shown.forEach(function (channel) {
+                var item = action(channel.title, function () { play(channel); });
+                if (httpsThumbnail(channel.thumbnail)) {
+                    item.css({display: 'flex', alignItems: 'center'});
+                    $(document.createElement('img')).attr({alt: '', loading: 'lazy', decoding: 'async'})
+                        .css({width: '4.5em', height: '2.5em', objectFit: 'contain', marginRight: '1em'})
+                        .one('error', function () { $(this).remove(); }).attr('src', channel.thumbnail).prependTo(item);
+                }
+            });
+            if (!shown.length) scroll.append($('<div class="settings-param-title"></div>').text('Каналы не найдены'));
+            if (active() && Lampa.Controller.enabled().name === 'content') focus();
+        }
+
+        function load() {
+            screen.activity.loader(true);
+            catalog = providerRequest('/channels', {source: 'rutube'}, function (data) {
+                if (closed) return;
+                screen.activity.loader(false);
+                channels = data.items || [];
+                draw();
+            }, function (message) {
+                if (closed) return;
+                screen.activity.loader(false);
+                scroll.clear();
+                scroll.append($('<div class="settings-param-title"></div>').text(message));
+                last = action('Повторить загрузку каналов', load)[0];
+                if (active() && Lampa.Controller.enabled().name === 'content') focus();
+            });
+        }
+
+        this.create = function () {
+            scroll.minus();
+            scroll.body().addClass('explorer-list');
+            load();
+        };
+        this.render = function (js) { return scroll.render(js); };
+        this.start = function () {
+            Lampa.Controller.add('content', {
+                toggle: focus,
+                up: function () {
+                    if (Navigator.canmove('up')) Navigator.move('up');
+                    else Lampa.Controller.toggle('head');
+                },
+                down: function () { Navigator.move('down'); },
+                left: function () { Lampa.Controller.toggle('menu'); },
+                back: function () { Lampa.Activity.backward(); }
+            });
+            Lampa.Controller.toggle('content');
+        };
+        this.pause = this.stop = function () {
+            cancelStream();
+            if (channels) screen.activity.loader(false);
+        };
+        this.destroy = function () {
+            closed = true;
+            if (catalog) catalog.abort();
+            cancelStream();
+            scroll.destroy();
+        };
+    }
+
+    function installTv() {
+        Lampa.Component.add('showoff_tv', TvChannels);
+        function open() {
+            Lampa.Activity.push({component: 'showoff_tv', title: tvTitle, url: ''});
+        }
+        var icon = '<svg><use xlink:href="#sprite-tv"></use></svg>';
+        if (Lampa.Menu && Lampa.Menu.addButton) Lampa.Menu.addButton(icon, tvTitle, open);
+        else if (typeof document !== 'undefined') {
+            $('<li class="menu__item selector"><div class="menu__ico">' + icon +
+                '</div><div class="menu__text">' + tvTitle + '</div></li>')
+                .on('hover:enter', open).appendTo($('.menu .menu__list').first());
+        }
+        // The CUB IPTV component builds its playlist picker and group menu asynchronously.
+        function bindIptv(event) {
+            if (event.component !== 'iptv' || !window.MutationObserver) return;
+            var activity = event.object.activity;
+            if (event.type === 'destroy' && activity.showoffTvObserver) activity.showoffTvObserver.disconnect();
+            if (event.type !== 'create' || activity.showoffTvObserver) return;
+            var root = activity.render();
+            function addEntry() {
+                root.find('.iptv-list__items .scroll__body, .iptv-menu__list').each(function () {
+                    var list = $(this);
+                    if (list.children('.showoff-tv-entry').length) return;
+                    var button = $('<div class="selector showoff-tv-entry"></div>').text(tvTitle)
+                        .addClass(list.hasClass('iptv-menu__list') ? 'iptv-menu__list-item' : 'iptv-playlist-item')
+                        .on('hover:enter', open).prependTo(list);
+                    var current = Lampa.Activity.active();
+                    if (current && current.activity === activity && Lampa.Controller.enabled().name === 'content' &&
+                            (!root.find('.focus').length || list.closest('.iptv-menu, .iptv-list').find('.focus').length)) {
+                        Lampa.Controller.collectionAppend(button);
+                    }
+                });
+            }
+            activity.showoffTvObserver = new window.MutationObserver(addEntry);
+            activity.showoffTvObserver.observe(root[0], {childList: true, subtree: true});
+            addEntry();
+        }
+        Lampa.Listener.follow('activity', bindIptv);
+        var current = Lampa.Activity && Lampa.Activity.active && Lampa.Activity.active();
+        if (current && current.component === 'iptv') bindIptv({type: 'create', component: 'iptv', object: current});
+    }
+
     function install() {
         if (window.showoffInstalled) return;
         window.showoffInstalled = true;
         if (direct) settings();
+        installTv();
         Lampa.Component.add('showoff', ResultList);
         Lampa.Listener.follow('full', function (event) {
             if (event.type !== 'complite' || !event.data || !event.data.movie) return;
@@ -1523,14 +2113,15 @@
             var button = $('<div class="full-start__button selector view--showoff">' +
                 '<svg><use xlink:href="#sprite-play"></use></svg><span>RUTUBE / VK Видео</span></div>');
             button.on('hover:enter', function (_, context) {
-                var title = $.trim(movie.title || movie.name || movie.original_title || movie.original_name || '');
-                if (!title) return Lampa.Noty.show('У карточки нет названия для поиска.');
-                var seriesTitle = title;
                 var season = Number(context && context.season) || 0;
                 var episode = Number(context && context.episode) || 0;
                 var isSeries = season > 0 || movie.media_type === 'tv' || (movie.media_type !== 'movie' &&
                     !!(movie.first_air_date || movie.number_of_seasons || (movie.seasons && movie.seasons.length) ||
                     (!movie.release_date && (movie.name || movie.original_name))));
+                var title = $.trim(isSeries ? movie.name || movie.original_name || movie.title || movie.original_title || '' :
+                    movie.title || movie.original_title || movie.name || movie.original_name || '');
+                if (!title) return Lampa.Noty.show('У карточки нет названия для поиска.');
+                var seriesTitle = title;
                 if (season > 0) title += ' ' + season + ' сезон';
                 if (episode > 0) title += ' ' + episode + ' серия';
                 Lampa.Activity.push({component: 'showoff', url: '', movie: movie, search: title, title: title,

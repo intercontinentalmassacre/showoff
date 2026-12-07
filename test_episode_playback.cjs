@@ -19,7 +19,7 @@ function events() {
     };
 }
 
-function playbackFixture(player = 'android', quality = '720') {
+function playbackFixture(player = 'android', quality = '720', playPart = false) {
     const calls = [];
     const storage = {showoff_server_url: 'https://showoff.test', showoff_preferred_quality: quality};
     const played = [];
@@ -87,6 +87,7 @@ function playbackFixture(player = 'android', quality = '720') {
     };
     const source = plugin.replace('        function search(source, section) {',
         '        this.playEpisodeForTest = play;\n' +
+        '        this.episodeEntryForTest = episodeEntry;\n' +
         '        this.preferredQualityForTest = preferredQuality;\n' +
         '        function search(source, section) {');
     vm.runInNewContext(source, {window: {appready:true}, $, Lampa, setTimeout, clearTimeout});
@@ -102,19 +103,41 @@ function playbackFixture(player = 'android', quality = '720') {
     episode(vk, 3, 'vk-e3');
     episode(rutube, 3, 'rutube-e3');
     episode(vk, 2, 'vk-e2');
-    const selected = episode(rutube, 2, 'rutube-e2');
+    const full = episode(rutube, 2, 'rutube-e2');
     episode(rutube, 2, 'duplicate-e2');
     episode(vk, 1, 'vk-e1');
 
-    const screen = new Component({series: true, movie: {id: 42}});
+    const screen = new Component({series: true, movie: {id: 42, episode_run_time: [31]}});
     screen.activity = {};
     active = {activity: screen.activity};
     storage.account = {profile: {id: 5}};
+    const part = screen.episodeEntryForTest(rutube, {
+        id: 'rutube-part-6', title: 'Джеймс Мэй: О, Повар! 2 Сезон 2 Серия / 6 Часть', duration: 183
+    }, group);
+    part.item = item;
+    group.entries.push(part);
+    const selected = playPart ? part : full;
     screen.playEpisodeForTest(selected.source, selected.video, item, null, selected);
     return {calls, played, storage, notices, roads, player: Lampa.Player, videoEvents,
         preferredQuality: screen.preferredQualityForTest,
         update: (hash, road) => timelineEvents.send('update', {data: {hash, road}})};
 }
+
+test('playing an upload part tracks only that upload and does not replace the full-episode resume point', () => {
+    const {calls, played, storage, videoEvents} = playbackFixture('inner', '720', true);
+    const previous = {season: 2, episode: 1, source: 'vk', id: 'vk-e1', title: 'Первый эпизод'};
+    storage.showoff_resume_5 = {'["tmdb","42"]': previous};
+    assert.deepEqual(calls.map(call => call.params.id), ['rutube-part-6']);
+    calls.shift().reply('https://example.test/part-6.mp4');
+    assert.equal(played[0].episode, undefined);
+    assert.equal(played[0].playlist, undefined);
+    assert.match(played[0].title, /6 Часть$/);
+    videoEvents.send('play');
+    videoEvents.send('ended');
+    assert.deepEqual({...storage.showoff_watched_5}, {'["rutube","rutube-part-6"]': true});
+    assert.deepEqual(lastPlayed(storage), previous);
+    assert.equal(calls.length, 0);
+});
 
 function lastPlayed(storage, profile = 5) {
     return Object.values(storage['showoff_resume_' + profile] || {})[0];

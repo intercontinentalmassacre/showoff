@@ -38,6 +38,7 @@ class FakeCDN(BaseHTTPRequestHandler):
 class PluginTests(unittest.TestCase):
     def serve(self, handler):
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        httpd.public_url = ""
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
@@ -62,6 +63,36 @@ class PluginTests(unittest.TestCase):
             urlopen(master + "x")
         self.assertEqual(error.exception.code, 403)
         error.exception.close()
+
+    def test_live_catalog_playlist_and_segment_use_stable_channel_entry(self):
+        cdn = self.serve(FakeCDN)
+        api = self.serve(server.Handler)
+        channel_id = "a" * 32
+        channel = {"id": channel_id, "title": "Прямой эфир", "thumbnail": "https://pic.rtbcdn.ru/logo.jpg"}
+        with patch.object(server, "rutube_channels", return_value=[channel]), \
+                patch.object(server, "rutube_live_streams", return_value=[cdn + "master"]):
+            with urlopen(api + "channels?source=rutube") as response:
+                self.assertEqual(json.load(response), {"items": [channel]})
+            with urlopen(api + "channels.m3u") as response:
+                playlist = response.read().decode().splitlines()
+            link = api + "live/" + channel_id + ".m3u8"
+            self.assertEqual(playlist[0], "#EXTM3U")
+            self.assertEqual(playlist[-1], link)
+            with urlopen(api + "play?source=rutube&live=1&id=" + channel_id) as response:
+                self.assertEqual(urljoin(api, json.load(response)["path"]), link)
+            with urlopen(link) as response:
+                variant = urljoin(link, response.read().decode().splitlines()[-1])
+            self.assertTrue(variant.startswith(api + "media/"))
+            with urlopen(variant) as response:
+                segment = urljoin(variant, response.read().decode().splitlines()[-1])
+            with urlopen(Request(segment, headers={"Range": "bytes=0-2"})) as response:
+                self.assertEqual((response.status, response.read()), (206, b"abc"))
+        with patch.object(server, "rutube_live_streams", side_effect=providers.LiveUnavailable):
+            with self.assertRaises(HTTPError) as error:
+                urlopen(api + "play?source=rutube&live=1&id=" + channel_id)
+            self.assertEqual(error.exception.code, 403)
+            self.assertEqual(json.load(error.exception)["code"], "live_unavailable")
+            error.exception.close()
 
     def test_vk_search_and_play(self):
         video = {"owner_id": -42, "id": 7, "title": "Серия 1", "duration": 120,

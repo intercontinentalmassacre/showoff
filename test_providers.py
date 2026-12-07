@@ -13,6 +13,34 @@ import server
 
 
 class ProviderTests(unittest.TestCase):
+    def test_rutube_catalog_keeps_only_public_live_channels_and_merges_pages(self):
+        channel = {"id": "a" * 32, "title": " RUTUBE  TV ", "is_livestream": True, "stream_type": "broadcast",
+                   "author": {"avatar_url": "https://pic.rtbcdn.ru/logo.jpg"}}
+        filtered = [dict(channel, id="b" * 32, is_paid=True), dict(channel, id="c" * 32, origin_type="ifrm"),
+                    dict(channel, id="d" * 32, is_adult=True), dict(channel, id="e" * 32, is_livestream=False)]
+        feeds = [{"results": [channel, *filtered], "has_next": True},
+                 {"results": [channel, dict(channel, id="f" * 32)], "has_next": False}]
+        with patch.object(providers, "fetch_json", side_effect=feeds) as request:
+            items = providers.rutube_channels()
+        self.assertEqual(items, [{"id": code * 32, "title": "RUTUBE TV", "thumbnail": "https://pic.rtbcdn.ru/logo.jpg"}
+                                 for code in "af"])
+        self.assertEqual(request.call_args_list, [call(providers.RUTUBE_TV_LIST + str(page)) for page in (1, 2)])
+
+    def test_rutube_live_reads_hls_and_respects_access(self):
+        allowed = {"stream_type": "broadcast", "acl_access": {"allowed": True}, "has_video": True,
+                   "live_streams": {"hls": [{"url": "https://third-party.example/live.m3u8"},
+                                           {"url": "https://bl.rutube.ru/live.m3u8?temporary_token=x"}]}}
+        with patch.object(providers, "fetch_json", return_value=allowed):
+            self.assertEqual(providers.rutube_live_streams("a" * 32), ["https://bl.rutube.ru/live.m3u8?temporary_token=x"])
+        for unavailable in (dict(allowed, acl_access={"allowed": False}), dict(allowed, drm_token="protected")):
+            with patch.object(providers, "fetch_json", return_value=unavailable):
+                with self.assertRaises(providers.LiveUnavailable):
+                    providers.rutube_live_streams("a" * 32)
+        denial = HTTPError("https://rutube.ru/", 403, "Forbidden", None, None)
+        with patch.object(providers, "fetch_json", side_effect=denial):
+            with self.assertRaises(providers.LiveUnavailable):
+                providers.rutube_live_streams("a" * 32)
+
     def test_rutube_respects_playback_access(self):
         payload = {
             "acl_access": {"allowed": False},
@@ -27,6 +55,7 @@ class ProviderTests(unittest.TestCase):
             {"owner_id": -42, "id": 7, "title": "Серия 1", "content_restricted": 1},
             {"owner_id": -42, "id": 8, "title": "Серия 2"},
             {"owner_id": -42, "id": 9, "title": "Серия 3", "upcoming": 1},
+            {"owner_id": -42, "id": 10, "title": "Название", "live": 1},
         ]
         with patch.object(providers, "vk", return_value=items):
             self.assertEqual([item["id"] for item in providers.search("vk", "Название")], ["-42_8"])
@@ -159,8 +188,9 @@ class ProviderTests(unittest.TestCase):
             "episode": 3,
             "episode_title": "  Полное название  ",
         }
-        with patch.object(providers, "fetch_json", return_value={"results": [source]}):
-            item = providers.search("rutube", "Сериал")[0]
+        live = dict(source, id="b" * 32, is_livestream=True, stream_type="broadcast")
+        with patch.object(providers, "fetch_json", return_value={"results": [live, source]}):
+            item, = providers.search("rutube", "Сериал")
         self.assertEqual(item["title"], source["title"])
         self.assertEqual(item["thumbnail"], source["thumbnail_url"])
         self.assertEqual((item["season"], item["episode"], item["episodeTitle"]), (2, 3, "Полное название"))

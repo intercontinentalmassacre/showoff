@@ -17,7 +17,8 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 from providers import (
-    HEADERS, RUTUBE_ID, VK_ID, QualityUnavailable, VideoError, positive_int, qualities, resolve, search, web_url,
+    HEADERS, RUTUBE_ID, RUTUBE_LIVE_DENIED, VK_ID, LiveUnavailable, QualityUnavailable, VideoError,
+    positive_int, qualities, resolve, rutube_channels, rutube_live_streams, search, web_url,
 )
 
 KEY = secrets.token_bytes(32)
@@ -25,6 +26,21 @@ PLUGIN = Path(__file__).with_name("showoff.js")
 MIME_HLS = "application/vnd.apple.mpegurl"
 URI_ATTRIBUTE = re.compile(r'([:,]URI=")([^"]+)(")')
 MAX_PLAYLIST = 8 * 1024 * 1024
+LIVE_PATH = re.compile(r"/live/([0-9a-f]{32})\.m3u8")
+LIVE_DRM = re.compile(br'^#EXT-X-(?:SESSION-)?KEY:.*(?:METHOD=SAMPLE-AES|KEYFORMAT="(?!identity"))', re.I | re.M)
+
+
+def live_path(channel_id):
+    return "/live/" + channel_id + ".m3u8"
+
+
+def channel_playlist(items, base):
+    lines = ["#EXTM3U"]
+    for channel in items:
+        logo = channel["thumbnail"].replace('"', '%22')
+        lines.append('#EXTINF:-1 tvg-id="%s" tvg-logo="%s",%s' % (channel["id"], logo, channel["title"]))
+        lines.append(base + live_path(channel["id"]))
+    return ("\n".join(lines) + "\n").encode()
 
 
 def media_link(url, extension, expiry):
@@ -46,7 +62,7 @@ def unpack_link(name):
     return url, ext, expiry
 
 
-def rewrite_playlist(body, base, expiry):
+def rewrite_playlist(body, base, expiry, link_prefix=""):
     lines = body.decode("utf-8-sig").splitlines()
     if not lines or lines[0].strip() != "#EXTM3U":
         raise VideoError("Источник вернул неверный плейлист.")
@@ -59,7 +75,7 @@ def rewrite_playlist(body, base, expiry):
         ext = suffix if re.fullmatch(r"[a-z0-9]{1,6}", suffix) else "bin"
         if playlist:
             ext = "m3u8"
-        return media_link(url, ext, expiry)
+        return link_prefix + media_link(url, ext, expiry)
 
     variant = False
     for i, line in enumerate(lines):
@@ -106,16 +122,33 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    def public_base(self):
+        host = self.headers.get("Host", "")
+        if not re.fullmatch(r"[a-zA-Z0-9.\[\]:_-]+", host):
+            return None
+        return self.server.public_url or "http://" + host
+
     def do_GET(self):
         req = urlsplit(self.path)
+        live = LIVE_PATH.fullmatch(req.path)
         try:
             if req.path == "/showoff.js":
-                host = self.headers.get("Host", "")
-                if not re.fullmatch(r"[a-zA-Z0-9.\[\]:_-]+", host):
+                base = self.public_base()
+                if not base:
                     return self.json({"error": "Некорректный Host."}, 400)
-                base = self.server.public_url or "http://" + host
                 script = PLUGIN.read_text().replace('"__SHOWOFF_BASE_URL__"', json.dumps(base))
                 self.send_body(200, "application/javascript; charset=utf-8", script.encode())
+            elif req.path == "/channels":
+                if parse_qs(req.query).get("source", [""])[0] != "rutube":
+                    return self.json({"error": "Неизвестный источник."}, 400)
+                self.json({"items": rutube_channels()})
+            elif req.path == "/channels.m3u":
+                base = self.public_base()
+                if not base:
+                    return self.json({"error": "Некорректный Host."}, 400)
+                self.send_body(200, MIME_HLS, channel_playlist(rutube_channels(), base))
+            elif live:
+                self.relay_live(live[1])
             elif req.path.startswith("/media/"):
                 try:
                     url, extension, expiry = unpack_link(req.path[len("/media/"):])
@@ -138,6 +171,11 @@ class Handler(BaseHTTPRequestHandler):
                         return self.json({"error": "Некорректный ID видео."}, 400)
                     if req.path == "/qualities":
                         return self.json({"qualities": qualities(source, video_id)})
+                    if params.get("live", [""])[0] == "1":
+                        if source != "rutube":
+                            return self.json({"error": "Телеканалы доступны только для RUTUBE."}, 400)
+                        rutube_live_streams(video_id)
+                        return self.json({"path": live_path(video_id)})
                     value = params.get("quality", ["auto"])[0]
                     quality = positive_int(value)
                     if value != "auto" and quality is None:
@@ -150,6 +188,8 @@ class Handler(BaseHTTPRequestHandler):
             pass
         except QualityUnavailable as error:
             self.json({"error": str(error), "retryable": error.retryable, "code": error.code}, 422)
+        except LiveUnavailable as error:
+            self.json({"error": str(error), "retryable": error.retryable, "code": error.code}, 403)
         except VideoError as error:
             self.json({"error": str(error), "retryable": error.retryable}, 422)
         except HTTPError as error:
@@ -158,7 +198,19 @@ class Handler(BaseHTTPRequestHandler):
         except (URLError, TimeoutError, OSError, ValueError, KeyError, TypeError):
             self.json({"error": "Не удалось получить ответ источника. Попробуйте ещё раз."}, 502)
 
-    def relay(self, url, extension, expiry):
+    def relay_live(self, channel_id):
+        for url in rutube_live_streams(channel_id):
+            try:
+                return self.relay(url, "m3u8", int(time.time()) + 86400, "../media/")
+            except LiveUnavailable:
+                continue
+            except HTTPError as error:
+                if error.code not in RUTUBE_LIVE_DENIED:
+                    raise
+                error.close()
+        raise LiveUnavailable()
+
+    def relay(self, url, extension, expiry, link_prefix=""):
         headers = dict(HEADERS)
         if extension != "m3u8" and self.headers.get("Range"):
             headers["Range"] = self.headers["Range"]
@@ -169,7 +221,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = upstream.read(MAX_PLAYLIST + 1)
                 if len(body) > MAX_PLAYLIST:
                     raise VideoError("Слишком большой плейлист.")
-                self.send_body(200, MIME_HLS, rewrite_playlist(body, upstream.url, expiry))
+                if link_prefix and LIVE_DRM.search(body):
+                    raise LiveUnavailable()
+                self.send_body(200, MIME_HLS, rewrite_playlist(body, upstream.url, expiry, link_prefix))
             else:
                 self.headers_for(upstream.status, mime, upstream.headers.get("Content-Length"))
                 for key in ("Accept-Ranges", "Content-Range"):

@@ -24,9 +24,19 @@ class QualityUnavailable(VideoError):
         super().__init__("Для этого ролика недоступно выбранное качество.")
 
 
+class LiveUnavailable(VideoError):
+    code = "live_unavailable"
+    retryable = False
+
+    def __init__(self):
+        super().__init__("RUTUBE не открыл этот эфир для вашего подключения.")
+
+
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; Lampa Showoff/1.0)"}
 LIMIT = 20
 RUTUBE_ID = re.compile(r"[0-9a-f]{32}")
+RUTUBE_TV_LIST = "https://rutube.ru/api/v2/video/stream/tvbroadcastinfo/?tvprogramm=false&alias=all&category=1&per_page=300&page="
+RUTUBE_LIVE_DENIED = {401, 403, 404, 410, 451}
 VK_ID = re.compile(r"-?[1-9][0-9]*_[1-9][0-9]*")
 VK_EMBED_HOSTS = {"vk.com", "vk.ru", "vkvideo.ru"}
 VK_GUEST_CLIENT_ID = "52461373"
@@ -160,6 +170,66 @@ def rutube_available(video):
                    ("is_paid", "is_deleted", "is_hidden", "is_locked", "is_audio"))
 
 
+def rutube_channels():
+    channels = {}
+    for page in range(1, 6):
+        feed = fetch_json(RUTUBE_TV_LIST + str(page))
+        results = feed.get("results")
+        if not isinstance(results, list):
+            raise VideoError("RUTUBE вернул неверный список телеканалов.")
+        for channel in results:
+            if (not isinstance(channel, dict) or channel.get("stream_type") != "broadcast"
+                    or not channel.get("is_livestream") or not rutube_available(channel)
+                    or channel.get("is_adult") or channel.get("origin_type") == "ifrm"
+                    or channel.get("common_subscription_product_codes")):
+                continue
+            channel_id = channel.get("id")
+            title = channel.get("title")
+            if not isinstance(channel_id, str) or not RUTUBE_ID.fullmatch(channel_id) or not isinstance(title, str):
+                continue
+            title = " ".join(title.split())
+            if not title:
+                continue
+            author = channel.get("author")
+            avatar = author.get("avatar_url") if isinstance(author, dict) else None
+            channels.setdefault(channel_id, {"id": channel_id, "title": title,
+                "thumbnail": https_thumbnail(avatar) or https_thumbnail(channel.get("thumbnail_url"))})
+        if not results or not feed.get("has_next"):
+            break
+    return list(channels.values())
+
+
+def rutube_live_streams(video_id):
+    try:
+        payload = fetch_json("https://rutube.ru/api/play/options/%s/?format=json" % video_id)
+    except HTTPError as error:
+        if error.code not in RUTUBE_LIVE_DENIED:
+            raise
+        error.close()
+        raise LiveUnavailable() from error
+
+    access = payload.get("acl_access")
+    if (payload.get("stream_type") != "broadcast" or not rutube_available(payload) or payload.get("is_adult")
+            or payload.get("has_video") == 0 or payload.get("drm_token")
+            or isinstance(access, dict) and access.get("allowed") in (False, "0", "false")):
+        raise LiveUnavailable()
+    streams = payload.get("live_streams")
+    entries = streams.get("hls") if isinstance(streams, dict) else None
+    urls = {}
+    for entry in entries if isinstance(entries, list) else []:
+        url = entry.get("url") if isinstance(entry, dict) and entry.get("is_video", True) else None
+        if not web_url(url):
+            continue
+        parsed = urlsplit(url)
+        if (parsed.scheme == "https" and parsed.port in (None, 443)
+                and parsed.hostname.endswith((".rutube.ru", ".rtbcdn.ru"))
+                and parsed.path.lower().endswith(".m3u8")):
+            urls[url] = None
+    if not urls:
+        raise LiveUnavailable()
+    return list(urls)
+
+
 def vk_available(video):
     flags = ("is_private", "is_deleted", "content_restricted", "processing", "converting", "upcoming")
     return video.get("can_view") not in (0, "0") and not any(video.get(key) for key in flags)
@@ -223,13 +293,14 @@ def search(source, query):
             continue
         if source == "rutube":
             video_id = str(video.get("id", ""))
-            if not RUTUBE_ID.fullmatch(video_id) or not rutube_available(video):
+            if (not RUTUBE_ID.fullmatch(video_id) or not rutube_available(video)
+                    or video.get("is_livestream") is True or video.get("stream_type") == "broadcast"):
                 continue
             channel = video.get("author")
             author = channel.get("name") if isinstance(channel, dict) else ""
         else:
             video_id = "%s_%s" % (video.get("owner_id"), video.get("id"))
-            if not VK_ID.fullmatch(video_id) or not vk_available(video):
+            if not VK_ID.fullmatch(video_id) or not vk_available(video) or video.get("live") in (1, "1"):
                 continue
             author = video.get("owner_name")
         title = video.get("title")
