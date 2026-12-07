@@ -7,15 +7,30 @@ const vm = require('node:vm');
 
 const plugin = fs.readFileSync(require.resolve('./showoff.js'), 'utf8');
 
+function events() {
+    const listeners = new Map();
+    return {
+        follow(name, callback) {
+            if (!listeners.has(name)) listeners.set(name, new Set());
+            listeners.get(name).add(callback);
+        },
+        remove(name, callback) { listeners.get(name)?.delete(callback); },
+        send(name, data) { for (const callback of [...(listeners.get(name) || [])]) callback(data); }
+    };
+}
+
 function playbackFixture(player = 'android', quality = '720') {
     const calls = [];
     const storage = {showoff_server_url: 'https://showoff.test', showoff_preferred_quality: quality};
     const played = [];
     const notices = [];
+    const roads = {};
+    const playerEvents = events();
+    const videoEvents = events();
+    const timelineEvents = events();
     let open = false;
     let active;
     let Component;
-    let updateTimeline;
     const item = {find: () => ({text: () => ''})};
     const $ = {extend: Object.assign, trim: text => text.trim(), ajax(options) {
         const xhr = {
@@ -47,12 +62,17 @@ function playbackFixture(player = 'android', quality = '720') {
         Scroll: class {},
         Platform: {is: platform => platform === player},
         Player: {
-            play(data) { open = true; played.push(data); },
+            play(data) {
+                open = true;
+                played.push(data);
+                playerEvents.send(player === 'android' ? 'external' : 'start', data);
+            },
             opened: () => open,
-            close() { open = false; },
+            close() { open = false; playerEvents.send('destroy'); },
             playlist() {},
-            listener: {follow() {}, remove() {}}
+            listener: playerEvents
         },
+        PlayerVideo: {listener: videoEvents},
         Noty: {show: message => notices.push(message)},
         Storage: {
             get: (name, fallback) => storage[name] || fallback,
@@ -61,8 +81,8 @@ function playbackFixture(player = 'android', quality = '720') {
         },
         Utils: {hash: identity => identity},
         Timeline: {
-            view: hash => ({hash, time: 0, duration: 0, percent: 0}),
-            listener: {follow(event, callback) { updateTimeline = callback; }}
+            view: hash => ({hash, time: 0, duration: 0, percent: 0, ...roads[hash]}),
+            listener: timelineEvents
         }
     };
     const source = plugin.replace('        function search(source, section) {',
@@ -91,8 +111,13 @@ function playbackFixture(player = 'android', quality = '720') {
     active = {activity: screen.activity};
     storage.account = {profile: {id: 5}};
     screen.playEpisodeForTest(selected.source, selected.video, item, null, selected);
-    return {calls, played, storage, notices, preferredQuality: screen.preferredQualityForTest,
-        update: (hash, road) => updateTimeline({data: {hash, road}})};
+    return {calls, played, storage, notices, roads, player: Lampa.Player, videoEvents,
+        preferredQuality: screen.preferredQualityForTest,
+        update: (hash, road) => timelineEvents.send('update', {data: {hash, road}})};
+}
+
+function lastPlayed(storage, profile = 5) {
+    return Object.values(storage['showoff_resume_' + profile] || {})[0];
 }
 
 test('Android receives concrete neighboring episodes, with one entry per episode', () => {
@@ -119,6 +144,67 @@ test('Android inferred completion does not mark skipped episodes as watched', ()
     update(selected.timeline.hash, {percent: 93, duration: 1000, time: 930});
     assert.deepEqual({...storage.showoff_watched_5}, {'[["tmdb",42],2,2]': true});
     assert.equal(storage.showoff_watched_9, undefined);
+});
+
+test('Android saves the launched copy and moves to neighbors only on confirmed progress', () => {
+    const {calls, played, storage, update} = playbackFixture();
+    calls.shift().reject('quality_unavailable');
+    calls.shift().reply('https://example.test/selected-vk.mp4');
+    assert.equal(lastPlayed(storage), undefined);
+    calls.shift().reply('https://example.test/previous.mp4');
+    assert.equal(lastPlayed(storage), undefined);
+    calls.shift().reply('https://example.test/next.mp4');
+    assert.equal(lastPlayed(storage)?.id, 'vk-e2');
+    assert.equal(lastPlayed(storage)?.source, 'vk');
+
+    const [previous, , next] = played[0].playlist;
+    update(previous.timeline.hash, {percent: 100, duration: 0, time: 0});
+    assert.equal(lastPlayed(storage)?.id, 'vk-e2');
+    storage.account = {profile: {id: 9}};
+    update(next.timeline.hash, {percent: 12, duration: 100, time: 12});
+    assert.equal(lastPlayed(storage)?.id, 'rutube-e3');
+    assert.equal(lastPlayed(storage, 9), undefined);
+
+    // New native clients report opened playlist items with the current item last.
+    previous.callback();
+    assert.equal(lastPlayed(storage)?.id, 'vk-e1');
+});
+
+test('the web player saves successful starts of resolved copies and leaves failed transitions alone', () => {
+    const {calls, played, storage, player, videoEvents} = playbackFixture('inner');
+    calls.shift().reject('quality_unavailable');
+    calls.shift().reply('https://example.test/selected-vk.mp4');
+    assert.equal(lastPlayed(storage), undefined);
+    videoEvents.send('play');
+    assert.equal(lastPlayed(storage)?.id, 'vk-e2');
+
+    const [previous, , next] = played[0].playlist;
+    next.url(() => { player.close(); player.play(next); });
+    calls.shift().reply('https://example.test/next.mp4');
+    assert.equal(lastPlayed(storage)?.id, 'vk-e2');
+    videoEvents.send('play');
+    assert.equal(lastPlayed(storage)?.id, 'rutube-e3');
+    previous.url(() => assert.fail('transition launched'));
+    calls.shift().reject();
+    assert.equal(lastPlayed(storage)?.id, 'rutube-e3');
+});
+
+test('web and Android use the same timeline and replay completed episodes from the start', () => {
+    const web = playbackFixture('inner');
+    const android = playbackFixture();
+    const hash = 'showoff:showoff_watched_5:[["tmdb",42],2,2]';
+    web.roads[hash] = {time: 210, duration: 1000, percent: 21};
+    android.roads[hash] = {time: 950, duration: 1000, percent: 95};
+    web.calls.shift().reply('https://example.test/selected.mp4');
+    android.calls.shift().reply('https://example.test/selected.mp4');
+    for (const call of android.calls) call.reply('https://example.test/' + call.params.id + '.mp4');
+    assert.equal(web.played[0].timeline.hash, android.played[0].timeline.hash);
+    assert.equal(web.played[0].timeline.time, 210);
+    assert.equal(android.played[0].timeline.time, 0);
+
+    // Android.openPlayer refreshes timeline fields before handing the item to the APK.
+    Object.assign(android.played[0].timeline, android.roads[hash]);
+    assert.equal(JSON.parse(JSON.stringify(android.played[0])).timeline.time, 0);
 });
 
 test('playback tries the preferred quality on alternative copies before per-video Auto', () => {

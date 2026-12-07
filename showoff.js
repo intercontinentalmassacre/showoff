@@ -442,6 +442,25 @@
         Lampa.Storage.set(watch.storage, entries);
     }
 
+    function resumeStorage(profile) {
+        return 'showoff_resume' + profile.slice(watchedStorage.length);
+    }
+
+    function resumeEntries(storage) {
+        var entries = Lampa.Storage.get(storage, {});
+        return entries && typeof entries === 'object' && !Array.isArray(entries) ? entries : {};
+    }
+
+    function rememberPlayback(point) {
+        if (!point) return;
+        var entries = resumeEntries(point.storage);
+        var previous = entries[point.key];
+        if (previous && previous.season === point.season && previous.episode === point.episode &&
+                previous.source === point.source && previous.id === point.id && previous.title === point.title) return;
+        entries[point.key] = {season: point.season, episode: point.episode, source: point.source, id: point.id, title: point.title};
+        Lampa.Storage.set(point.storage, entries);
+    }
+
     function reachedEnd(time, duration) {
         return isFinite(time) && isFinite(duration) && duration > 0 && time / duration >= 0.9;
     }
@@ -450,30 +469,50 @@
         if (playbackObserved) return;
         playbackObserved = true;
         var playerEvents = Lampa.Player.listener;
-        if (playerEvents) playerEvents.follow('start', function (data) {
-            var videoEvents = Lampa.PlayerVideo && Lampa.PlayerVideo.listener;
-            if (!videoEvents || !data.showoffWatch) return;
-            function complete() { setWatched(data.showoffWatch, true); }
-            function progress(event) {
-                if (reachedEnd(event.current, event.duration)) complete();
-            }
-            function detach() {
-                videoEvents.remove('timeupdate', progress);
-                videoEvents.remove('ended', complete);
-                playerEvents.remove('destroy', detach);
-            }
-            videoEvents.follow('timeupdate', progress);
-            videoEvents.follow('ended', complete);
-            playerEvents.follow('destroy', detach);
-        });
+        if (playerEvents) {
+            playerEvents.follow('external', function (data) {
+                nativeWatch = data.showoffNativeWatch || null;
+                rememberPlayback(data.showoffResume);
+            });
+            playerEvents.follow('start', function (data) {
+                nativeWatch = null;
+                var videoEvents = Lampa.PlayerVideo && Lampa.PlayerVideo.listener;
+                if (!videoEvents || (!data.showoffWatch && !data.showoffResume)) return;
+                var confirmed = false;
+                function remember() {
+                    if (confirmed) return;
+                    confirmed = true;
+                    rememberPlayback(data.showoffResume);
+                }
+                function progress(event) {
+                    if (event.current > 0) remember();
+                    if (data.showoffWatch && reachedEnd(event.current, event.duration)) setWatched(data.showoffWatch, true);
+                }
+                function complete() {
+                    remember();
+                    if (data.showoffWatch) setWatched(data.showoffWatch, true);
+                }
+                function detach() {
+                    videoEvents.remove('play', remember);
+                    videoEvents.remove('timeupdate', progress);
+                    videoEvents.remove('ended', complete);
+                    playerEvents.remove('destroy', detach);
+                }
+                videoEvents.follow('play', remember);
+                videoEvents.follow('timeupdate', progress);
+                videoEvents.follow('ended', complete);
+                playerEvents.follow('destroy', detach);
+            });
+        }
         if (Lampa.Timeline && Lampa.Timeline.listener) Lampa.Timeline.listener.follow('update', function (event) {
             var data = event.data;
-            var watch = nativeWatch && data && nativeWatch.entries[data.hash];
-            if (!watch || !data.road) return;
+            var entry = nativeWatch && data && nativeWatch.entries[data.hash];
+            if (!entry || !data.road) return;
             var road = data.road;
             // Android can report guessed completion for episodes skipped in its playlist.
+            if (isFinite(road.time) && isFinite(road.duration) && road.time > 0 && road.duration > 0) rememberPlayback(entry.resume);
             var ended = nativeWatch.single && road.percent === 100 && road.time === 0 && road.duration === 0;
-            if (ended || reachedEnd(road.time, road.duration)) setWatched(watch, true);
+            if (ended || reachedEnd(road.time, road.duration)) setWatched(entry.watch, true);
         });
     }
 
@@ -496,6 +535,56 @@
         var foundSeasons = {};
         var chooserFocus;
         var contextEpisode;
+        var seasonGroup;
+        var resumeButton;
+        var resumeEntry;
+        var viewProfile;
+
+        function seriesKey() {
+            var card = object.movie || {};
+            var catalog = card.source || object.source || 'tmdb';
+            if (card.id) return JSON.stringify([catalog, String(card.id)]);
+            var title = $.trim(String(card.original_name || object.seriesTitle || card.name || object.search || '')).toLowerCase();
+            return title ? JSON.stringify([catalog, title, String(card.first_air_date || '').slice(0, 4)]) : '';
+        }
+
+        function savedResume() {
+            return resumeEntries(resumeStorage(watchedProfile()))[seriesKey()];
+        }
+
+        function resumePoint(entry, profile) {
+            if (!series || !entry || !entry.video || !entry.source || !entry.video.id) return null;
+            var key = seriesKey();
+            if (!key) return null;
+            var season = positiveInt(entry.season);
+            var number = positiveInt(entry.number);
+            if (!season && entry.group) {
+                // An unnumbered search result belongs to this screen, but has no verified episode identity.
+                season = positiveInt(entry.group.season);
+                number = 0;
+            }
+            return {storage: resumeStorage(profile), key: key, season: season, episode: number,
+                source: entry.source.id, id: String(entry.video.id), title: String(entry.video.title || entry.label || '')};
+        }
+
+        function rememberSeason(n) {
+            var key = seriesKey();
+            if (!key) return;
+            var saved = savedResume();
+            if (saved && saved.id) return;
+            rememberPlayback({storage: resumeStorage(watchedProfile()), key: key, season: n, episode: 0, id: '', source: '', title: ''});
+        }
+
+        function openSavedSeries() {
+            viewProfile = watchedProfile();
+            var saved = savedResume();
+            if (object.season > 0) openSeason(object.season, object.episode);
+            else if (saved && positiveInt(saved.season)) openSeason(positiveInt(saved.season));
+            else {
+                var resumeUnknown = saved && saved.id && selectedSources().some(function (source) { return source.id === saved.source; });
+                showInitialView(resumeUnknown ? 'unknown' : 'seasons');
+            }
+        }
 
         function preferredQuality() {
             var value = String(Lampa.Storage.get('showoff_preferred_quality', 'auto'));
@@ -682,7 +771,7 @@
             if (!series || !episode) return;
             if (episode.season && episode.number) {
                 var card = object.movie || {};
-                var show = card.id ? [card.source || 'tmdb', card.id] :
+                var show = card.id ? [card.source || object.source || 'tmdb', card.id] :
                     $.trim(String(object.seriesTitle || object.search || '')).toLowerCase();
                 return JSON.stringify([show, episode.season, episode.number]);
             }
@@ -701,7 +790,41 @@
             update(watched(key));
         }
 
+        function refreshResume() {
+            var saved = savedResume();
+            var season = seriesView === 'season' ? chooserFocus : 0;
+            var show = seriesView !== 'seasons' && saved && saved.id && saved.season === season &&
+                (!contextEpisode || contextEpisode === saved.episode);
+            var source = show && selectedSources().filter(function (s) { return s.id === saved.source; })[0];
+            var match = show && seasonGroup && seasonGroup.entries.filter(function (entry) {
+                return entry.number === saved.episode && (!source || entry.source.id === source.id && String(entry.video.id) === saved.id);
+            })[0];
+            if (!source && !match) {
+                if (resumeButton) resumeButton.remove();
+                resumeButton = resumeEntry = null;
+                return;
+            }
+            if (!resumeButton || !$.contains(scroll.body()[0], resumeButton[0])) {
+                resumeButton = row('', '', function () {
+                    if (resumeEntry) play(resumeEntry.source, resumeEntry.video, resumeButton, null, resumeEntry);
+                }).addClass('showoff-resume');
+                scroll.body().prepend(resumeButton);
+            }
+            resumeEntry = match || {source: source, video: {id: saved.id, title: saved.title}, season: season,
+                number: saved.episode, label: saved.title, item: resumeButton, group: seasonGroup};
+            var location = [];
+            if (season) location.push('сезон ' + season);
+            if (saved.episode) location.push('серия ' + saved.episode);
+            resumeButton.find('.torrent-item__title').text('Продолжить' + (location.length ? ' · ' + location.join(', ') : ''));
+            resumeButton.find('.torrent-item__details').text(resumeEntry.source.name + ' · ' + resumeEntry.video.title);
+        }
+
         function refreshWatched(event) {
+            if (event.name === resumeStorage(watchedProfile())) {
+                refreshResume();
+                return;
+            }
+            if (event.name === 'account' && viewProfile !== watchedProfile() && current()) openSavedSeries();
             if (event.name !== watchedProfile() && event.name !== 'account') return;
             scroll.body().find('[data-showoff-watch]').each(function () {
                 var item = $(this);
@@ -829,27 +952,57 @@
             if (force) Lampa.Player.runas('android');
             try {
                 Lampa.Player.play(first);
-                if (!android) Lampa.Player.playlist(playlist);
+                if (Lampa.Player.playlist) Lampa.Player.playlist(playlist);
+                if (android && !Lampa.Player.listener) {
+                    nativeWatch = first.showoffNativeWatch;
+                    rememberPlayback(first.showoffResume);
+                }
             } finally {
                 if (force) Lampa.Player.runas('');
             }
         }
 
-        function watchNative(entries, profile) {
-            nativeWatch = {entries: {}, single: entries.length === 1};
+        function trackPlayable(playable, entry, profile) {
+            playable.showoffResume = resumePoint(entry, profile);
+            var key = watchKey(entry);
+            if (!key) return;
+            playable.showoffWatch = {storage: profile, key: key};
             if (!Lampa.Timeline || !Lampa.Timeline.view || !Lampa.Utils || !Lampa.Utils.hash) return;
-            entries.forEach(function (entry) {
-                var key = watchKey(entry.episode);
-                if (!key) return;
-                var hash = Lampa.Utils.hash('showoff:' + profile + ':' + key);
-                nativeWatch.entries[hash] = {storage: profile, key: key};
-                entry.playable.timeline = Lampa.Timeline.view(hash);
-            });
+            var timeline = Lampa.Timeline.view(Lampa.Utils.hash('showoff:' + profile + ':' + key));
+            if (timeline.percent >= 90 || reachedEnd(timeline.time, timeline.duration)) {
+                timeline.time = timeline.duration = timeline.percent = 0;
+            }
+            playable.timeline = timeline;
         }
 
-        function prepareNative(playback, episode, first, choices, profile, quality, launch) {
+        function watchNative(entries, profile, selected, copy) {
+            var tracking = {entries: {}, single: entries.length === 1};
+            entries.forEach(function (entry) {
+                var playable = entry.playable;
+                trackPlayable(playable, entry.episode, profile);
+                var point = playable.showoffResume;
+                if (point) playable.callback = function () {
+                    if (nativeWatch === tracking) rememberPlayback(point);
+                };
+                var timeline = playable.timeline;
+                if (!timeline) return;
+                tracking.entries[timeline.hash] = {watch: playable.showoffWatch, resume: point};
+                // Lampa refreshes the native timeline from storage just before serializing it.
+                timeline.toJSON = function () {
+                    var completed = timeline.percent >= 90 || reachedEnd(timeline.time, timeline.duration);
+                    return {hash: timeline.hash, profile: timeline.profile, time: completed ? 0 : timeline.time,
+                        duration: completed ? 0 : timeline.duration, percent: completed ? 0 : timeline.percent};
+                };
+            });
+            var launch = copy ? $.extend({}, selected) : selected;
+            Object.defineProperty(launch, 'showoffNativeWatch', {value: tracking, configurable: true});
+            return launch;
+        }
+
+        function prepareNative(playback, episode, resolved, first, choices, profile, quality, launch) {
             var position = choices.findIndex(function (choice) { return choice[0] === episode; });
-            var entries = [null, {episode: episode, playable: first}, null];
+            var initial = {episode: resolved, playable: first};
+            var entries = [null, initial, null];
             var neighbours = position >= 0 && Lampa.Storage.field('playlist_next') ?
                 [choices[position - 1], null, choices[position + 1]] : [];
             var remaining = neighbours.filter(Boolean).length;
@@ -858,11 +1011,11 @@
             function ready() {
                 if (!playback.finish() || !current() || Lampa.Controller.enabled().name !== 'content') return;
                 var readyEntries = entries.filter(function (entry) {
-                    return entry && (entry.episode === episode || entry.playable.url !== first.url);
+                    return entry && (entry === initial || entry.playable.url !== first.url);
                 });
-                watchNative(readyEntries, profile);
                 // Keep the Android launch object outside its own playlist.
-                launch($.extend({}, first), readyEntries.map(function (entry) { return entry.playable; }));
+                var player = watchNative(readyEntries, profile, first, true);
+                launch(player, readyEntries.map(function (entry) { return entry.playable; }));
             }
 
             if (!remaining) return ready();
@@ -889,6 +1042,10 @@
                     delete playable.hls_type;
                     delete playable.launch_player;
                     delete playable.timeline;
+                    delete playable.callback;
+                    delete playable.showoffNativeWatch;
+                    delete playable.showoffResume;
+                    delete playable.showoffWatch;
                 }
 
                 function resolve(switchItem) {
@@ -900,15 +1057,16 @@
                     resolveEpisode(playback, choice, quality, function (next, data) {
                         playback.finish();
                         if (closed || !Lampa.Player.opened()) return;
-                        if (last !== playable) reloadLast();
+                        var reloadPrevious = last !== playable && reloadLast;
                         last = playable;
                         reloadLast = reload;
                         $.extend(playable, playerItem(next, data));
                         if (forceAndroid(data)) {
                             playable.launch_player = 'android';
-                            watchNative([{episode: next, playable: playable}], profile);
-                        }
+                            watchNative([{episode: next, playable: playable}], profile, playable);
+                        } else trackPlayable(playable, next, profile);
                         switchItem();
+                        if (reloadPrevious) reloadPrevious();
                     }, function (message) {
                         playback.finish();
                         if (closed || !Lampa.Player.opened()) return;
@@ -918,7 +1076,6 @@
                     });
                 }
 
-                playable.showoffWatch = {storage: profile, key: watchKey(entry)};
                 if (entry === episode) {
                     $.extend(playable, first);
                     last = playable;
@@ -943,13 +1100,12 @@
                 var android = force || (Lampa.Platform.is('android') && Lampa.Storage.field('player') === 'android');
                 observePlayback();
                 if (android) {
-                    prepareNative(playback, episode, first, choices, profile, quality, function (player, playlist) {
+                    prepareNative(playback, episode, resolved, first, choices, profile, quality, function (player, playlist) {
                         launchPlayer(player, playlist, true, force);
                     });
                 } else {
                     playback.finish();
-                    var key = watchKey(episode);
-                    if (key) first.showoffWatch = {storage: profile, key: key};
+                    trackPlayable(first, resolved, profile);
                     var playlist = choices.length > 1 && Lampa.Player.listener && Lampa.Player.opened && Lampa.Player.close ?
                         webPlaylist(episode, first, choices, profile, quality) : [first];
                     launchPlayer(first, playlist, false, false);
@@ -1190,6 +1346,9 @@
         function showInitialView(view) {
             cancelListRequests();
             seriesView = view;
+            seasonGroup = null;
+            contextEpisode = 0;
+            resumeButton = resumeEntry = null;
             lastFocus = null;
             selectedSources().forEach(function (source) {
                 if (!initialResults[source.id] && !initialErrors[source.id]) loadInitial(source);
@@ -1211,7 +1370,8 @@
 
         function renderUnknown() {
             scroll.body().empty();
-            var empty = true;
+            refreshResume();
+            var empty = !resumeEntry;
             selectedSources().forEach(function (source) {
                 var items = (initialResults[source.id] || []).filter(function (v) { return !videoNumbers(v).season; });
                 appendInitialStatus(source);
@@ -1226,12 +1386,15 @@
 
         function openSeason(n, episode) {
             cancelListRequests();
-            var group = {entries: []};
+            var group = {season: n, entries: []};
+            seasonGroup = group;
             seriesView = 'season';
             chooserFocus = n;
             contextEpisode = episode;
             scroll.body().empty();
             lastFocus = null;
+            rememberSeason(n);
+            refreshResume();
             selectedSources().forEach(function (source) {
                 var section = $('<div></div>');
                 scroll.append(section);
@@ -1272,6 +1435,7 @@
                             section.append(videoRow(source, video, group));
                         });
                         if (!merged.length && !error) section.append(row('Ничего не найдено', 'Повторить поиск', load));
+                        refreshResume();
                         refreshFocus();
                     });
                 }
@@ -1290,14 +1454,13 @@
             explorer.appendFiles(scroll.render());
             initFilterButton();
             scroll.minus(explorer.render().find('.explorer__files-head'));
-            if (series) {
-                if (object.season > 0) openSeason(object.season, object.episode);
-                else showInitialView('seasons');
-            } else showMovies();
+            if (series) openSavedSeries();
+            else showMovies();
             return this.render();
         };
 
         this.start = function () {
+            if (series && viewProfile !== watchedProfile()) openSavedSeries();
             Lampa.Controller.add('showoff-filter-head', {
                 toggle: function () {
                     var head = explorer.render().find('.explorer__files-head');
@@ -1371,6 +1534,7 @@
                 if (season > 0) title += ' ' + season + ' сезон';
                 if (episode > 0) title += ' ' + episode + ' серия';
                 Lampa.Activity.push({component: 'showoff', url: '', movie: movie, search: title, title: title,
+                    source: movie.source || event.object.source || 'tmdb',
                     series: isSeries, seriesTitle: seriesTitle, season: season, episode: episode});
             });
             var sourcesPanel = root.find('.buttons--container').first();
