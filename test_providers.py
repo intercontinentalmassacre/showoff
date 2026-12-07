@@ -5,7 +5,7 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import call, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import providers
@@ -196,8 +196,34 @@ class ProviderTests(unittest.TestCase):
                 self.assertEqual(providers.qualities("rutube", "a" * 32), [720, 360])
                 self.assertEqual(providers.resolve("rutube", "a" * 32), (master, "m3u8"))
                 self.assertEqual(providers.resolve("rutube", "a" * 32, 720), (selected, "m3u8"))
-                with self.assertRaisesRegex(providers.VideoError, "выбранное качество"):
+                with self.assertRaisesRegex(providers.QualityUnavailable, "выбранное качество"):
                     providers.resolve("rutube", "a" * 32, 1080)
+
+    def test_rutube_temporary_playlist_errors_do_not_mark_quality_unavailable(self):
+        master = "https://cdn.example/master.m3u8"
+        variant = "https://cdn.example/720.m3u8"
+        playlist = (
+            b'#EXTM3U\n'
+            b'#EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2"\n720.m3u8\n'
+        )
+        video = {"video_balancer": {"m3u8": master}}
+
+        def fetch(url):
+            if url == failed_url:
+                raise URLError("Временно недоступно")
+            return playlist
+
+        with patch.object(providers, "fetch_json", return_value=video):
+            with patch.object(providers, "fetch", side_effect=fetch):
+                for failed_url in (master, variant):
+                    with self.subTest(failed_url=failed_url):
+                        with self.assertRaisesRegex(providers.VideoError, "Не удалось получить плейлист") as error:
+                            providers.resolve("rutube", "a" * 32, 720)
+                        self.assertNotIsInstance(error.exception, providers.QualityUnavailable)
+            with patch.object(providers, "fetch", return_value=playlist.rsplit(b"720.m3u8", 1)[0]):
+                with self.assertRaisesRegex(providers.VideoError, "Не удалось получить плейлист") as error:
+                    providers.resolve("rutube", "a" * 32, 720)
+                self.assertNotIsInstance(error.exception, providers.QualityUnavailable)
 
     def test_rutube_keeps_master_with_separate_audio_in_auto(self):
         master = "https://cdn.example/master.m3u8"
@@ -231,6 +257,19 @@ class ProviderTests(unittest.TestCase):
                         urlopen(base + "/play" + query + "&quality=high")
                     with invalid.exception as error:
                         self.assertEqual(error.code, 400)
+                    with self.assertRaises(HTTPError) as unavailable:
+                        urlopen(base + "/play" + query + "&quality=480")
+                    with unavailable.exception as error:
+                        self.assertEqual(error.code, 422)
+                        detail = json.load(error)
+                    self.assertEqual(detail["code"], "quality_unavailable")
+                    self.assertEqual(detail["error"], "Для этого ролика недоступно выбранное качество.")
+                with patch.object(providers, "vk", side_effect=URLError("Временно недоступно")):
+                    with self.assertRaises(HTTPError) as offline:
+                        urlopen(base + "/play" + query + "&quality=720")
+                    with offline.exception as error:
+                        self.assertEqual(error.code, 502)
+                        self.assertNotIn("code", json.load(error))
             finally:
                 httpd.shutdown()
 

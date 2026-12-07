@@ -16,7 +16,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
-from providers import HEADERS, RUTUBE_ID, VK_ID, VideoError, positive_int, qualities, resolve, search, web_url
+from providers import (
+    HEADERS, RUTUBE_ID, VK_ID, QualityUnavailable, VideoError, positive_int, qualities, resolve, search, web_url,
+)
 
 KEY = secrets.token_bytes(32)
 PLUGIN = Path(__file__).with_name("showoff.js")
@@ -146,6 +148,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({"error": "Адрес не найден."}, 404)
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except QualityUnavailable as error:
+            self.json({"error": str(error), "retryable": error.retryable, "code": error.code}, 422)
         except VideoError as error:
             self.json({"error": str(error), "retryable": error.retryable}, 422)
         except HTTPError as error:

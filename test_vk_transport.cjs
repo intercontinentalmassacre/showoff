@@ -9,13 +9,14 @@ const guestToken = 'test+key/with=reserved&characters';
 
 // Start a movie search through the registered component and inspect exactly what
 // Lampa.Reguest.native receives. Android treats an object body as JSON.
-function startSearch(personalToken) {
+function startSearch(personalToken, preferredSource) {
     const calls = [];
     let Component;
     const element = {
         addClass() { return this; },
         empty() { return this; },
         append() { return this; },
+        on() { return this; },
         text() { return this; },
         find() { return this; }
     };
@@ -32,18 +33,22 @@ function startSearch(personalToken) {
             timeout() {}
             native(url, success, failure, body) { calls.push({url, body, success}); }
         },
-        Storage: {get: () => ''},
+        Storage: {get: key => key === 'showoff_preferred_source' ? preferredSource : ''},
         Listener: {follow() {}},
         SettingsApi: {addComponent() {}, addParam() {}},
         Component: {add(name, ctor) { Component = ctor; }},
         Scroll: class { render() { return element; } body() { return element; } append() {} minus() {} },
-        Explorer: class { render() { return element; } appendFiles() {} }
+        Explorer: class { render() { return element; } appendFiles() {} appendHead() {} }
     };
     vm.runInNewContext(plugin, {
         window: {appready: true}, Lampa, $, localStorage: {getItem: () => personalToken}
     });
     new Component({search: title}).create();
-    assert.equal(calls.shift().body, false);  // RUTUBE search remains a GET.
+    if (preferredSource !== 'vk') {
+        const rutube = calls.shift();
+        assert.equal(new URL(rutube.url).hostname, 'rutube.ru');
+        assert.equal(rutube.body, false);
+    }
     return calls;
 }
 
@@ -64,6 +69,12 @@ function checkGuestSearch(calls) {
 
 test('VK guest login and search reach the Android bridge as form data', () => {
     checkGuestSearch(startSearch(''));
+});
+
+test('a saved source limits movie searches before the first network request', () => {
+    assert.deepEqual(startSearch('', 'rutube'), []);
+    checkGuestSearch(startSearch('', 'vk'));
+    checkGuestSearch(startSearch('', 'unrecognized'));
 });
 
 test('a rejected personal token falls back to public search', () => {

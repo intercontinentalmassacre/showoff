@@ -17,6 +17,13 @@ class ConfigurationError(VideoError):
     retryable = False
 
 
+class QualityUnavailable(VideoError):
+    code = "quality_unavailable"
+
+    def __init__(self):
+        super().__init__("Для этого ролика недоступно выбранное качество.")
+
+
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; Lampa Showoff/1.0)"}
 LIMIT = 20
 RUTUBE_ID = re.compile(r"[0-9a-f]{32}")
@@ -316,28 +323,35 @@ def hls_lines(url):
 
 def rutube_qualities(sources):
     variants = {}
+    incomplete = False
     for url, extension in sources:
         if extension != "m3u8":
             continue
         lines = hls_lines(url)
+        if not any(line.startswith(("#EXT-X-STREAM-INF:", "#EXTINF:")) for line in lines):
+            incomplete = True
+            continue
         # Отдельные аудио и субтитры подключаются через исходный мастер-плейлист.
         if any(line.startswith("#EXT-X-MEDIA:") for line in lines):
             continue
-        for line, child in zip(lines, lines[1:]):
-            if not line.startswith("#EXT-X-STREAM-INF:") or not child.strip() or child.startswith("#"):
-                continue
+        stream_count = sum(line.startswith("#EXT-X-STREAM-INF:") for line in lines)
+        entries = [(line, child.strip()) for line, child in zip(lines, lines[1:])
+                   if line.startswith("#EXT-X-STREAM-INF:") and child.strip() and not child.lstrip().startswith("#")]
+        if len(entries) != stream_count:
+            incomplete = True
+        for line, child in entries:
             height = re.search(r"\bRESOLUTION=\d+x(\d+)\b", line, re.I)
             codecs = re.search(r'\bCODECS="([^"]+)"', line, re.I)
             if not height or not codecs or re.search(r"[:,]AUDIO=", line, re.I):
                 continue
             if not all(re.search(codec, codecs[1], re.I) for codec in (r"\bavc[13]\.", r"\bmp4a\.")):
                 continue
-            child_url = urljoin(url, child.strip())
+            child_url = urljoin(url, child)
             if web_url(child_url):
                 children = variants.setdefault(int(height[1]), [])
                 if child_url not in children:
                     children.append(child_url)
-    return variants
+    return variants, incomplete
 
 
 def vk_videos(video_id):
@@ -358,7 +372,9 @@ def vk_qualities(files):
 
 def qualities(source, video_id):
     if source == "rutube":
-        heights = rutube_qualities(rutube_sources(video_id))
+        heights, incomplete = rutube_qualities(rutube_sources(video_id))
+        if incomplete and not heights:
+            raise VideoError("Не удалось получить список качеств RUTUBE. Попробуйте ещё раз.")
     else:
         video = next(vk_videos(video_id), {})
         heights = vk_qualities(video.get("files"))
@@ -370,12 +386,19 @@ def resolve(source, video_id, quality=None):
         sources = rutube_sources(video_id)
         if quality is None and sources:
             return sources[0]
-        if quality is not None:
-            for url in rutube_qualities(sources).get(quality, []):
+        if quality is not None and sources:
+            variants, incomplete = rutube_qualities(sources)
+            candidates = variants.get(quality, [])
+            for url in candidates:
                 if any(line.startswith("#EXTINF:") for line in hls_lines(url)):
                     return url, "m3u8"
+            if incomplete or candidates:
+                raise VideoError("Не удалось получить плейлист RUTUBE. Попробуйте ещё раз.")
+            raise QualityUnavailable()
     else:
+        found = False
         for video in vk_videos(video_id):
+            found = True
             files = video.get("files")
             if quality is not None:
                 url = vk_qualities(files).get(quality)
@@ -385,6 +408,6 @@ def resolve(source, video_id, quality=None):
             direct = vk_stream(files) or vk_embed_stream(video.get("player"))
             if direct:
                 return direct
-    if quality is not None:
-        raise VideoError("Для этого ролика недоступно выбранное качество.")
+        if quality is not None and found:
+            raise QualityUnavailable()
     raise VideoError("Источник не выдал доступный HLS или MP4. Выберите другой ролик.")

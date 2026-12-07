@@ -110,8 +110,10 @@
         var listingQualities = path === '/qualities';
         var selectedQuality = positiveInt(params.quality);
 
-        function fail(message, retryable) {
-            d.reject({responseJSON: {error: message, retryable: retryable !== false}});
+        function fail(message, retryable, code) {
+            var detail = {error: message, retryable: retryable !== false};
+            if (code) detail.code = code;
+            d.reject({responseJSON: detail});
         }
 
         function get(url, form, callback, type, onError) {
@@ -151,7 +153,9 @@
             else fail(noStream);
         }
 
-        function qualityUnavailable() { fail('Для этого ролика недоступно выбранное качество.'); }
+        function qualityUnavailable() {
+            fail('Для этого ролика недоступно выбранное качество.', true, 'quality_unavailable');
+        }
 
         function openRutube(options) {
             var fallback = options['default'];
@@ -159,19 +163,31 @@
             if (/\.m3u8(?:[?#]|$)/i.test(fallback)) hls.push(fallback);
             hls = hls.filter(function (url, i, all) { return httpUrl(url) && all.indexOf(url) === i; });
             var mp4 = options.mp4 || (/\.mp4(?:[?#]|$)/i.test(fallback) && fallback);
+            var hasSource = hls.length > 0 || httpUrl(mp4);
+            var incomplete = false;
 
             function ready(url) { d.resolve({url: url, hls_type: 'native'}); }
+
+            function unavailableMaster() {
+                incomplete = true;
+                nextMaster();
+            }
 
             function nextMaster() {
                 var master = hls.shift();
                 if (!master) {
+                    if (incomplete && (listingQualities || selectedQuality)) {
+                        return fail('Не удалось получить плейлист RUTUBE. Попробуйте ещё раз.');
+                    }
                     if (listingQualities) return d.resolve({qualities: []});
-                    if (selectedQuality) return qualityUnavailable();
+                    if (selectedQuality && hasSource) return qualityUnavailable();
                     if (httpUrl(mp4)) return stream(mp4);
                     return fail('RUTUBE не отдал доступный плейлист этого ролика. Попробуйте другой результат.');
                 }
                 get(master, null, function (text) {
-                    if (!/^\s*#EXTM3U/.test(text)) return nextMaster();
+                    if (!/^\s*#EXTM3U/.test(text) || !/(?:^|\n)#EXT(?:-X-STREAM-INF|INF):/.test(text)) {
+                        return unavailableMaster();
+                    }
                     // Мастер нужен плееру для подключения отдельных звуковых дорожек и субтитров.
                     if (/#EXT-X-MEDIA:/.test(text) || !/#EXT-X-STREAM-INF:/.test(text)) {
                         if (listingQualities || selectedQuality) return nextMaster();
@@ -179,20 +195,24 @@
                     }
                     var target = parseInt(Lampa.Storage.field('video_quality_default'), 10) || 1080;
                     var variants = [];
-                    var entry = /#EXT-X-STREAM-INF:([^\r\n]*)\r?\n([^#\r\n]+)/g;
+                    var entry = /^#EXT-X-STREAM-INF:([^\r\n]*)\r?\n([^#\r\n]+)/gm;
+                    var streamCount = (text.match(/^#EXT-X-STREAM-INF:/gm) || []).length;
                     var match;
                     while ((match = entry.exec(text))) {
+                        streamCount--;
+                        var child = $.trim(match[2]);
+                        if (!child || child.charAt(0) === '#') return unavailableMaster();
                         var height = /RESOLUTION=\d+x(\d+)/i.exec(match[1]);
                         var codecs = /\bCODECS="([^"]+)"/i.exec(match[1]);
                         if (!height || !codecs || !/\bavc[13]\./i.test(codecs[1]) || !/\bmp4a\./i.test(codecs[1]) ||
                                 /[:,]AUDIO=/i.test(',' + match[1])) continue;
-                        var child = $.trim(match[2]);
                         if (!httpUrl(child)) {
                             try { child = new URL(child, master).href; }
                             catch (_) { continue; }
                         }
                         if (httpUrl(child)) variants.push({height: Number(height[1]), url: child});
                     }
+                    if (streamCount) return unavailableMaster();
                     if (!variants.length) {
                         if (listingQualities || selectedQuality) return nextMaster();
                         return ready(master);
@@ -219,11 +239,16 @@
                         if (!child) return nextMaster();
                         get(child, null, function (media) {
                             if (/^\s*#EXTM3U/.test(media) && /#EXTINF:/.test(media)) ready(child);
-                            else nextVariant();
-                        }, 'text', nextVariant);
+                            else unavailableVariant();
+                        }, 'text', unavailableVariant);
+                    }
+
+                    function unavailableVariant() {
+                        incomplete = true;
+                        nextVariant();
                     }
                     nextVariant();
-                }, 'text', nextMaster);
+                }, 'text', unavailableMaster);
             }
             nextMaster();
         }
@@ -463,12 +488,43 @@
         var closed = false;
         var series = !!object.series;
         var seriesView = 'seasons';
-        var seriesGeneration = 0;
-        var seriesRequests = [];
+        var listGeneration = 0;
+        var listRequests = [];
         var initialResults = {};
         var initialErrors = {};
         var initialLoading = {};
         var chooserFocus;
+
+        function preferredQuality() {
+            var value = String(Lampa.Storage.get('showoff_preferred_quality', 'auto'));
+            return /^[1-9]\d{0,4}$/.test(value) ? value : 'auto';
+        }
+
+        function setPreferredQuality(value) {
+            value = String(value);
+            if (value !== 'auto' && !/^[1-9]\d{0,4}$/.test(value)) return;
+            Lampa.Storage.set('showoff_preferred_quality', value);
+            updateFilterButton();
+        }
+
+        function preferredSource() {
+            var value = Lampa.Storage.get('showoff_preferred_source', 'all');
+            return sources.some(function (source) { return source.id === value; }) ? value : 'all';
+        }
+
+        function selectedSources() {
+            var id = preferredSource();
+            return id === 'all' ? sources : sources.filter(function (source) { return source.id === id; });
+        }
+
+        function setPreferredSource(id) {
+            if (id === preferredSource() || id !== 'all' && !sources.some(function (source) { return source.id === id; })) return;
+            Lampa.Storage.set('showoff_preferred_source', id);
+            updateFilterButton();
+            if (!series) showMovies();
+            else if (seriesView === 'season') openSeason(chooserFocus);
+            else showInitialView(seriesView);
+        }
 
         function current() {
             var active = Lampa.Activity.active();
@@ -489,13 +545,81 @@
                 if (!closed && reason !== 'abort') {
                     var detail = response.responseJSON;
                     failed(detail && detail.error || 'Сервер Showoff недоступен. Проверьте подключение.',
-                        !detail || detail.retryable !== false);
+                        !detail || detail.retryable !== false, detail && detail.code);
                 }
             }).always(function () {
                 var index = pending.indexOf(xhr);
                 if (index >= 0) pending.splice(index, 1);
             });
             return xhr;
+        }
+
+        var filterButton;
+        var filterReturn = 'content';
+
+        function sourceName(value) {
+            var source = sources.filter(function (item) { return item.id === value; })[0];
+            return source ? source.name : 'Все источники';
+        }
+
+        function qualityName(value) {
+            return value === 'auto' ? 'Авто' : value + 'p';
+        }
+
+        function updateFilterButton() {
+            if (filterButton) filterButton.text('Фильтр · ' + sourceName(preferredSource()) + ' · ' + qualityName(preferredQuality()));
+        }
+
+        function closeFilterMenu() {
+            if (current()) Lampa.Controller.toggle(filterReturn);
+        }
+
+        function showFilterChoice(kind) {
+            var isSource = kind === 'source';
+            var value = isSource ? preferredSource() : preferredQuality();
+            var values = isSource ? ['all', 'rutube', 'vk'] : ['auto', '144', '240', '360', '480', '720', '1080', '1440', '2160'];
+            if (!isSource && values.indexOf(value) < 0) values.push(value);
+            Lampa.Select.show({
+                title: isSource ? 'Источник' : 'Качество',
+                items: values.map(function (item) {
+                    return {title: isSource ? sourceName(item) : qualityName(item), value: item, selected: item === value};
+                }),
+                onSelect: function (item) {
+                    if (isSource) setPreferredSource(item.value);
+                    else setPreferredQuality(item.value);
+                    if (current()) showFilterMenu();
+                },
+                onBack: function () { if (current()) showFilterMenu(); }
+            });
+        }
+
+        function showFilterMenu() {
+            Lampa.Select.show({
+                title: 'Настройки Showoff',
+                items: [
+                    {title: 'Источник: ' + sourceName(preferredSource()), value: 'source'},
+                    {title: 'Качество: ' + qualityName(preferredQuality()), value: 'quality'}
+                ],
+                onSelect: function (item) { showFilterChoice(item.value); },
+                onBack: closeFilterMenu
+            });
+        }
+
+        function openFilterMenu() {
+            if (!current()) return;
+            filterReturn = Lampa.Controller.enabled().name === 'showoff-filter-head' ? 'showoff-filter-head' : 'content';
+            showFilterMenu();
+        }
+
+        function initFilterButton() {
+            filterButton = $('<div class="simple-button simple-button--filter selector showoff-filter-button"></div>');
+            filterButton.on('hover:enter', function () {
+                if (!current()) return;
+                filterReturn = 'showoff-filter-head';
+                showFilterMenu();
+            });
+            explorer.appendHead(filterButton);
+            updateFilterButton();
         }
 
         function focusList() {
@@ -564,12 +688,16 @@
             episode.group.entries.forEach(function (entry) {
                 if (entry.season !== episode.season || !entry.number) return;
                 var videos = choices[entry.number] || (choices[entry.number] = []);
-                if (videos.some(function (video) { return video.source.id === entry.source.id; })) return;
+                if (videos.some(function (video) {
+                    return video.source.id === entry.source.id && video.video.id === entry.video.id;
+                })) return;
                 if (entry.source.id === episode.source.id && videos[0] && videos[0].source.id !== entry.source.id) {
                     videos.unshift(entry);
                 } else videos.push(entry);
             });
-            choices[episode.number] = [episode];
+            choices[episode.number] = [episode].concat((choices[episode.number] || []).filter(function (entry) {
+                return entry.source.id !== episode.source.id || entry.video.id !== episode.video.id;
+            }));
             return Object.keys(choices).map(Number).sort(function (a, b) { return a - b; }).map(function (number) { return choices[number]; });
         }
 
@@ -615,8 +743,8 @@
                         if (playRequest !== playback) return;
                         if (httpUrl(data.url)) done(data);
                         else failed(noStream);
-                    }, function (message) {
-                        if (playRequest === playback) failed(message);
+                    }, function (message, retryable, code) {
+                        if (playRequest === playback) failed(message, code);
                     });
                     if (playRequest === playback) requests.push(xhr);
                     xhr.always(function () {
@@ -632,17 +760,23 @@
         }
 
         function resolveEpisode(playback, choice, quality, done, failed) {
-            var index = 0;
-            function resolve() {
-                var entry = choice[index++];
-                var params = {source: entry.source.id, id: entry.video.id};
-                if (quality) params.quality = quality;
-                playback.get(params, function (data) { done(entry, data); }, function (message) {
-                    if (index < choice.length) resolve();
-                    else failed(message);
+            if (quality === 'auto') choice = choice.filter(function (entry, index) {
+                return choice.findIndex(function (copy) { return copy.source.id === entry.source.id; }) === index;
+            });
+            var attempts = choice.map(function (entry) { return {entry: entry, quality: quality}; });
+            function resolve(message) {
+                if (!attempts.length) return failed(message);
+                var attempt = attempts.shift();
+                var entry = attempt.entry;
+                var params = {source: entry.source.id, id: entry.video.id, quality: attempt.quality};
+                playback.get(params, function (data) { done(entry, data); }, function (error, code) {
+                    if (attempt.quality !== 'auto' && code === 'quality_unavailable') {
+                        attempts.push({entry: entry, quality: 'auto'});
+                    }
+                    resolve(error);
                 });
             }
-            resolve();
+            resolve(noStream);
         }
 
         function playerItem(entry, data) {
@@ -686,7 +820,7 @@
             });
         }
 
-        function prepareNative(playback, episode, first, choices, profile, launch) {
+        function prepareNative(playback, episode, first, choices, profile, quality, launch) {
             var position = choices.findIndex(function (choice) { return choice[0] === episode; });
             var entries = [null, {episode: episode, playable: first}, null];
             var neighbours = position >= 0 && Lampa.Storage.field('playlist_next') ?
@@ -710,14 +844,14 @@
             neighbours.forEach(function (choice, index) {
                 if (!choice) return;
                 function finish() { if (!--remaining) ready(); }
-                resolveEpisode(playback, choice, null, function (entry, data) {
+                resolveEpisode(playback, choice, quality, function (entry, data) {
                     entries[index] = {episode: entry, playable: playerItem(entry, data)};
                     finish();
                 }, finish);
             });
         }
 
-        function webPlaylist(episode, first, choices, profile) {
+        function webPlaylist(episode, first, choices, profile, quality) {
             var last, reloadLast;
             return choices.map(function (choice) {
                 var entry = choice[0];
@@ -736,7 +870,7 @@
                     var events = Lampa.Player.listener;
                     playback.onFinish = function () { events.remove('destroy', playback.abort); };
                     events.follow('destroy', playback.abort);
-                    resolveEpisode(playback, choice, null, function (next, data) {
+                    resolveEpisode(playback, choice, quality, function (next, data) {
                         playback.finish();
                         if (closed || !Lampa.Player.opened()) return;
                         if (last !== playable) reloadLast();
@@ -772,7 +906,9 @@
             var playback = beginPlayback(item);
             var entry = episode || {source: source, video: video};
             var profile = watchedProfile();
-            resolveEpisode(playback, [entry], quality, function (resolved, data) {
+            var selected = episodeChoices(episode).find(function (choice) { return choice[0] === episode; }) || [entry];
+            quality = quality || preferredQuality();
+            resolveEpisode(playback, selected, quality, function (resolved, data) {
                 if (!current() || Lampa.Controller.enabled().name !== 'content') return playback.finish();
                 var first = playerItem(resolved, data);
                 var choices = episodeChoices(episode);
@@ -780,7 +916,7 @@
                 var android = force || (Lampa.Platform.is('android') && Lampa.Storage.field('player') === 'android');
                 observePlayback();
                 if (android) {
-                    prepareNative(playback, episode, first, choices, profile, function (player, playlist) {
+                    prepareNative(playback, episode, first, choices, profile, quality, function (player, playlist) {
                         launchPlayer(player, playlist, true, force);
                     });
                 } else {
@@ -788,7 +924,7 @@
                     var key = watchKey(episode);
                     if (key) first.showoffWatch = {storage: profile, key: key};
                     var playlist = choices.length > 1 && Lampa.Player.listener && Lampa.Player.opened && Lampa.Player.close ?
-                        webPlaylist(episode, first, choices, profile) : [first];
+                        webPlaylist(episode, first, choices, profile, quality) : [first];
                     launchPlayer(first, playlist, false, false);
                 }
             }, function (message) {
@@ -799,34 +935,43 @@
 
         function search(source, section) {
             section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · Поиск…'));
-            request('/search', {source: source.id, q: object.search}, function (data) {
+            listSearch(source, object.search, function (error, items) {
+                if (error) {
+                    section.empty();
+                    var retry = row(source.name, error.message + (error.retryable ? ' Нажмите, чтобы повторить.' : ''), function () {
+                        if (error.retryable) search(source, section);
+                    });
+                    section.append(error.retryable ? retry : retry.removeClass('selector'));
+                    return refreshFocus();
+                }
                 section.empty().append($('<div class="settings-param-title"></div>').text(source.name));
-                if (!data.items.length) {
+                if (!items.length) {
                     section.append(row('Ничего не найдено', 'Повторить поиск', function () { search(source, section); }));
                 }
-                data.items.forEach(function (video) {
+                items.forEach(function (video) {
                     section.append(videoRow(source, video));
                 });
-                refreshFocus();
-            }, function (message, retryable) {
-                section.empty();
-                if (retryable) {
-                    section.append(row(source.name, message + ' Нажмите, чтобы повторить.', function () {
-                        search(source, section);
-                    }));
-                } else {
-                    section.append(row(source.name, message).removeClass('selector'));
-                }
                 refreshFocus();
             });
         }
 
-        function cancelSeriesRequests() {
+        function showMovies() {
+            cancelListRequests();
+            scroll.body().empty();
+            selectedSources().forEach(function (source) {
+                var section = $('<div></div>');
+                scroll.append(section);
+                search(source, section);
+            });
+        }
+
+        function cancelListRequests() {
             cancelQuality();
             if (playRequest) playRequest.abort();
-            seriesGeneration++;
-            var requests = seriesRequests;
-            seriesRequests = [];
+            initialLoading = {};
+            listGeneration++;
+            var requests = listRequests;
+            listRequests = [];
             requests.forEach(function (xhr) { xhr.abort(); });
         }
 
@@ -858,8 +1003,10 @@
                     $.contains(scroll.render()[0], episode.item[0]);
             }
             function choice(height) {
-                return {title: height ? height + 'p' : 'Авто', run: function () {
-                    play(episode.source, episode.video, episode.item, height ? String(height) : 'auto', episode);
+                var value = height ? String(height) : 'auto';
+                return {title: height ? height + 'p' : 'Авто', selected: value === preferredQuality(), run: function () {
+                    setPreferredQuality(value);
+                    play(episode.source, episode.video, episode.item, value, episode);
                 }};
             }
             var xhr = request('/qualities', {source: episode.source.id, id: episode.video.id}, function (data) {
@@ -898,7 +1045,7 @@
             var label = series ? episodeLabel(video, object.seriesTitle, numbers) : video.title;
             var item = row(label, info.join(' · '), function () {
                 cancelQuality();
-                play(source, video, item, 'auto', episode);
+                play(source, video, item, null, episode);
             }).addClass('showoff-video');
             var episode = {source: source, video: video, season: numbers.season, number: numbers.end ? null : numbers.episode,
                 group: group || null, item: item, label: label};
@@ -929,22 +1076,23 @@
             return line;
         }
 
-        function seriesSearch(source, query, callback) {
-            var generation = seriesGeneration;
+        function listSearch(source, query, callback) {
+            var generation = listGeneration;
             var xhr = request('/search', {source: source.id, q: query}, function (data) {
-                if (generation === seriesGeneration) callback(null, data.items || []);
+                if (generation === listGeneration) callback(null, data.items || []);
             }, function (message, retryable) {
-                if (generation === seriesGeneration) callback({message: message, retryable: retryable});
+                if (generation === listGeneration) callback({message: message, retryable: retryable});
             });
-            seriesRequests.push(xhr);
+            listRequests.push(xhr);
             xhr.always(function () {
-                var index = seriesRequests.indexOf(xhr);
-                if (index >= 0) seriesRequests.splice(index, 1);
+                var index = listRequests.indexOf(xhr);
+                if (index >= 0) listRequests.splice(index, 1);
             });
         }
 
         function renderSeasons() {
             if (seriesView !== 'seasons') return;
+            var visibleSources = selectedSources();
             var seasons = {};
             (object.movie && object.movie.seasons || []).forEach(function (s) {
                 var n = Number(s.season_number);
@@ -953,7 +1101,7 @@
             var count = parseInt(object.movie && object.movie.number_of_seasons, 10) || 0;
             for (var i = 1; i <= count; i++) seasons[i] = true;
             if (object.season > 0) seasons[object.season] = true;
-            sources.forEach(function (source) {
+            visibleSources.forEach(function (source) {
                 (initialResults[source.id] || []).forEach(function (video) {
                     var n = videoNumbers(video).season;
                     if (n) seasons[n] = true;
@@ -969,22 +1117,12 @@
                 item.attr('data-showoff-season', n);
                 scroll.append(item);
             });
-            var unknown = sources.some(function (source) {
+            var unknown = visibleSources.some(function (source) {
                 return (initialResults[source.id] || []).some(function (v) { return !videoNumbers(v).season; });
             });
-            if (unknown) scroll.append(row('Другие видео', 'Без указанного сезона', showUnknown));
-            sources.forEach(function (source) {
-                if (initialLoading[source.id]) scroll.append($('<div class="settings-param-title"></div>').text(source.name + ' · Поиск…'));
-                else if (initialErrors[source.id]) {
-                    var error = initialErrors[source.id];
-                    var retry = row(source.name, error.message + (error.retryable ? ' Нажмите, чтобы повторить.' : ''), function () {
-                        if (error.retryable) loadInitial(source);
-                    });
-                    if (!error.retryable) retry.removeClass('selector');
-                    scroll.append(retry);
-                }
-            });
-            if (!nums.length && !unknown && !sources.some(function (source) { return initialLoading[source.id] || initialErrors[source.id]; })) {
+            if (unknown) scroll.append(row('Другие видео', 'Без указанного сезона', function () { showInitialView('unknown'); }));
+            visibleSources.forEach(appendInitialStatus);
+            if (!nums.length && !unknown && !visibleSources.some(function (source) { return initialLoading[source.id] || initialErrors[source.id]; })) {
                 scroll.append($('<div class="settings-param-title"></div>').text('Видео не найдены'));
             }
             if (chooserFocus) {
@@ -994,40 +1132,68 @@
             refreshFocus();
         }
 
+        function appendInitialStatus(source) {
+            if (initialLoading[source.id]) {
+                scroll.append($('<div class="settings-param-title"></div>').text(source.name + ' · Поиск…'));
+            } else if (initialErrors[source.id]) {
+                var error = initialErrors[source.id];
+                var retry = row(source.name, error.message + (error.retryable ? ' Нажмите, чтобы повторить.' : ''), function () {
+                    if (error.retryable) loadInitial(source);
+                });
+                scroll.append(error.retryable ? retry : retry.removeClass('selector'));
+            }
+        }
+
+        function renderInitialView() {
+            if (seriesView === 'unknown') renderUnknown();
+            else renderSeasons();
+        }
+
+        function showInitialView(view) {
+            cancelListRequests();
+            seriesView = view;
+            lastFocus = null;
+            selectedSources().forEach(function (source) {
+                if (!initialResults[source.id] && !initialErrors[source.id]) loadInitial(source);
+            });
+            renderInitialView();
+        }
+
         function loadInitial(source) {
             initialLoading[source.id] = true;
             delete initialErrors[source.id];
-            renderSeasons();
-            seriesSearch(source, object.seriesTitle, function (error, items) {
+            renderInitialView();
+            listSearch(source, object.seriesTitle, function (error, items) {
                 initialLoading[source.id] = false;
                 if (error) initialErrors[source.id] = error;
                 else initialResults[source.id] = items;
-                renderSeasons();
+                renderInitialView();
             });
         }
 
-        function showUnknown() {
-            cancelSeriesRequests();
-            seriesView = 'unknown';
+        function renderUnknown() {
             scroll.body().empty();
-            sources.forEach(function (source) {
+            var empty = true;
+            selectedSources().forEach(function (source) {
                 var items = (initialResults[source.id] || []).filter(function (v) { return !videoNumbers(v).season; });
+                appendInitialStatus(source);
+                if (items.length || initialLoading[source.id] || initialErrors[source.id]) empty = false;
                 if (!items.length) return;
                 scroll.append($('<div class="settings-param-title"></div>').text(source.name + ' · Без указанного сезона'));
                 items.forEach(function (v) { scroll.append(videoRow(source, v)); });
             });
-            lastFocus = null;
+            if (empty) scroll.append($('<div class="settings-param-title"></div>').text('Видео без указанного сезона не найдены'));
             refreshFocus();
         }
 
         function openSeason(n) {
-            cancelSeriesRequests();
+            cancelListRequests();
             var group = {entries: []};
             seriesView = 'season';
             chooserFocus = n;
             scroll.body().empty();
             lastFocus = null;
-            sources.forEach(function (source) {
+            selectedSources().forEach(function (source) {
                 var section = $('<div></div>');
                 scroll.append(section);
                 function load() {
@@ -1035,7 +1201,7 @@
                     section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · Сезон ' + n + ' · Поиск…'));
                     var query = object.seriesTitle + ' ' + n + ' сезон';
                     if (object.season === n && object.episode > 0) query += ' ' + object.episode + ' серия';
-                    seriesSearch(source, query, function (error, items) {
+                    listSearch(source, query, function (error, items) {
                         section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · Сезон ' + n));
                         if (error) {
                             var retry = row(source.name, error.message + (error.retryable ? ' Нажмите, чтобы повторить.' : ''), load);
@@ -1079,24 +1245,32 @@
             scroll.body().addClass('explorer-list');
             if (series && Lampa.Storage.listener) Lampa.Storage.listener.follow('change', refreshWatched);
             explorer.appendFiles(scroll.render());
+            initFilterButton();
             scroll.minus(explorer.render().find('.explorer__files-head'));
             if (series) {
                 if (object.season > 0) openSeason(object.season);
-                else sources.forEach(loadInitial);
-            } else sources.forEach(function (source) {
-                var section = $('<div></div>');
-                scroll.append(section);
-                search(source, section);
-            });
+                else showInitialView('seasons');
+            } else showMovies();
             return this.render();
         };
 
         this.start = function () {
+            Lampa.Controller.add('showoff-filter-head', {
+                toggle: function () {
+                    var head = explorer.render().find('.explorer__files-head');
+                    Lampa.Controller.collectionSet(head);
+                    Lampa.Controller.collectionFocus(filterButton[0], head);
+                },
+                up: function () { Lampa.Controller.toggle('head'); },
+                down: function () { Lampa.Controller.toggle('content'); },
+                left: openFilterMenu,
+                back: function () { Lampa.Controller.toggle('content'); }
+            });
             Lampa.Controller.add('content', {
                 toggle: focusList,
                 up: function () {
                     if (Navigator.canmove('up')) Navigator.move('up');
-                    else Lampa.Controller.toggle('head');
+                    else Lampa.Controller.toggle('showoff-filter-head');
                 },
                 down: function () { Navigator.move('down'); },
                 right: function () {
@@ -1104,17 +1278,11 @@
                 },
                 left: function () {
                     if ($(lastFocus).hasClass('showoff-options')) Navigator.move('left');
-                    else Lampa.Controller.toggle('menu');
+                    else openFilterMenu();
                 },
                 back: function () {
                     if (series && seriesView !== 'seasons') {
-                        cancelSeriesRequests();
-                        seriesView = 'seasons';
-                        lastFocus = null;
-                        sources.forEach(function (source) {
-                            if (!initialResults[source.id] && !initialErrors[source.id]) loadInitial(source);
-                        });
-                        renderSeasons();
+                        showInitialView('seasons');
                     } else Lampa.Activity.backward();
                 }
             });
@@ -1129,7 +1297,7 @@
         this.destroy = function () {
             closed = true;
             if (series && Lampa.Storage.listener) Lampa.Storage.listener.remove('change', refreshWatched);
-            cancelSeriesRequests();
+            cancelListRequests();
             pending.slice().forEach(function (xhr) { xhr.abort(); });
             scroll.destroy();
             explorer.destroy();
