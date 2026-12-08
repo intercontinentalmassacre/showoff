@@ -1968,13 +1968,12 @@
         if (typeof document === 'undefined' || document.getElementById('showoff-list-style')) return;
         var css = [
             '.showoff-results{--so-ink:var(--lu-ink,#f3f6f5);--so-muted:var(--lu-muted,#becacb);--so-rail:var(--lu-rail,#222b32);--so-panel:var(--lu-panel,#2b363d);--so-surface:var(--lu-surface,#354349);--so-focus:var(--lu-focus,#a9ef72);--so-onfocus:var(--lu-onfocus,#11220c);--so-edge:rgba(222,239,243,.14)}',
-            '.showoff-results .explorer__files-head{background:linear-gradient(133deg,#283645,#26363a 55%,#192523);border-radius:.7em;box-shadow:inset 0 0 0 1px var(--so-edge);margin-bottom:.55em}',
-            'body.lumen-mica .showoff-results .explorer__files-head{background:var(--lu-mica)}',
+            '.showoff-results .explorer__files-head{margin-bottom:.55em}',
             '.showoff-results .showoff-filter-button{border-radius:.55em;background:var(--so-panel);color:var(--so-ink);box-shadow:inset 0 0 0 1px var(--so-edge);font-weight:620}',
             '.showoff-results .torrent-item{margin:0 0 .62em;padding:.68em .78em;background:var(--so-panel);color:var(--so-ink);border-radius:.68em;box-shadow:inset 0 0 0 1px var(--so-edge)}',
             '.showoff-results .torrent-item.focus,.showoff-results .torrent-item:focus-visible{background:var(--so-surface);outline:.16em solid var(--so-focus);outline-offset:-.16em}',
             '.showoff-results .torrent-item.focus:after{border-color:transparent}',
-            '.showoff-results .showoff-filter-button.focus,.showoff-results .showoff-filter-button:focus-visible{background:var(--so-focus);color:var(--so-onfocus);outline:.13em solid var(--so-focus);outline-offset:.13em}',
+            'body .showoff-results .simple-button.showoff-filter-button.focus,body .showoff-results .simple-button.showoff-filter-button:focus-visible{background:var(--so-surface);color:var(--so-ink);box-shadow:none;outline:.15em solid var(--so-focus);outline-offset:-.15em}',
             '.showoff-results .torrent-item__title{font-weight:650;line-height:1.28}.showoff-results .torrent-item__details,.showoff-original{color:var(--so-muted);opacity:1}',
             '.showoff-results .showoff-resume{background:var(--so-surface);box-shadow:inset 0 0 0 1px var(--so-edge)}.showoff-results .showoff-resume .torrent-item__title{color:var(--so-focus)}',
             '.showoff-line{display:flex;align-items:stretch;gap:.45em;margin-bottom:.62em}',
