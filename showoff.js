@@ -506,8 +506,22 @@
     function matchesExactEpisode(video, season, episode, minimumSeconds) {
         var numbers = videoNumbers(video);
         var duration = Number(video.duration);
-        return numbers.season === season && numbers.episode === episode && !numbers.end &&
-            !(duration > 0 && duration < minimumSeconds) && !episodeUploadPart(video, minimumSeconds, numbers);
+        if (numbers.season !== season || numbers.episode !== episode || numbers.end ||
+                (duration > 0 && duration < minimumSeconds) || episodeUploadPart(video, minimumSeconds, numbers)) return false;
+
+        // Provider metadata must not override a different episode or range in the title.
+        var title = String(video.title || '');
+        var label = episodeParts({title: title});
+        if (label.end || (label.season && label.season !== season) ||
+                (label.episode && label.episode !== episode)) return false;
+
+        // The general season parser reads the first marker; exact selection must check all of them.
+        var markers = /\bs\s*0*(\d{1,3})[.\s_-]*e\s*0*(\d{1,4})\b|\b0*(\d{1,3})x0*(\d{1,4})\b/gi;
+        var marker;
+        while ((marker = markers.exec(title))) {
+            if (Number(marker[1] || marker[3]) !== season || Number(marker[2] || marker[4]) !== episode) return false;
+        }
+        return true;
     }
 
     function episodeLabel(video, seriesTitle, numbers) {
