@@ -503,6 +503,13 @@
         return {season: parts.season, episode: parts.episode, end: parts.end};
     }
 
+    function matchesExactEpisode(video, season, episode, minimumSeconds) {
+        var numbers = videoNumbers(video);
+        var duration = Number(video.duration);
+        return numbers.season === season && numbers.episode === episode && !numbers.end &&
+            !(duration > 0 && duration < minimumSeconds) && !episodeUploadPart(video, minimumSeconds, numbers);
+    }
+
     function episodeLabel(video, seriesTitle, numbers) {
         numbers = numbers || videoNumbers(video);
         if (!numbers.episode) return String(video.title || '');
@@ -1205,6 +1212,12 @@
         }
 
         function refreshResume() {
+            // A directly selected episode must not offer a stale upload or jump to the next episode.
+            if (contextEpisode) {
+                if (resumeButton) resumeButton.remove();
+                resumeButton = resumeEntry = resumeResults = null;
+                return;
+            }
             var saved = savedResume();
             var season = seriesView === 'season' ? chooserFocus : 0;
             var show = seriesView !== 'seasons' && saved && saved.id && saved.season === season &&
@@ -1705,9 +1718,9 @@
             listSearch(source, searchTitle + suffix, function (error, items) {
                 if (error || !alternateTitle || items.some(function (video) {
                     if (!season) return true;
+                    if (episode) return matchesExactEpisode(video, season, episode, episodeShortLimit);
                     var numbers = videoNumbers(video);
-                    return numbers.season === season && (!episode || numbers.episode === episode) &&
-                        !episodeUploadPart(video, episodeShortLimit, numbers);
+                    return numbers.season === season && !episodeUploadPart(video, episodeShortLimit, numbers);
                 })) return callback(error, items);
                 listSearch(source, alternateTitle + suffix, function (otherError, others) {
                     if (otherError) return callback(items.length ? null : otherError, items);
@@ -1835,6 +1848,7 @@
             var seen = {};
             return previouslyFound.concat(items || []).filter(function (video) {
                 var numbers = videoNumbers(video);
+                if (contextEpisode && !matchesExactEpisode(video, n, contextEpisode, episodeShortLimit)) return false;
                 if (numbers.season && numbers.season !== n || seen[video.id]) return false;
                 seen[video.id] = true;
                 return true;
@@ -1854,7 +1868,8 @@
             seriesView = 'season';
             autoResumeFocus = true;
             chooserFocus = n;
-            contextEpisode = episode;
+            contextEpisode = positiveInt(episode);
+            var position = 'Сезон ' + n + (contextEpisode ? ' · Серия ' + contextEpisode : '');
             scroll.body().empty();
             lastFocus = null;
             rememberSeason(n);
@@ -1865,14 +1880,14 @@
                 function load() {
                     group.searching[source.id] = true;
                     group.entries = group.entries.filter(function (entry) { return entry.source.id !== source.id; });
-                    section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · Сезон ' + n + ' · Поиск…'));
+                    section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · ' + position + ' · Поиск…'));
                     refreshResume();
                     searchByTitle(source, n, contextEpisode, render);
                 }
                 function render(error, items) {
                     group.searching[source.id] = false;
                     group.failures[source.id] = Boolean(error);
-                    section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · Сезон ' + n));
+                    section.empty().append($('<div class="settings-param-title"></div>').text(source.name + ' · ' + position));
                     if (error) {
                         var retry = row(source.name, error.message + (error.retryable ? ' Нажмите, чтобы повторить.' : ''), load);
                         if (!error.retryable) retry.removeClass('selector');
@@ -1887,7 +1902,8 @@
                         }
                         section.append(videoRow(source, video, group));
                     });
-                    if (!merged.length && !error) section.append(row('Ничего не найдено', 'Повторить поиск', load));
+                    if (!merged.length && !error) section.append(row(contextEpisode ?
+                        'Серия ' + contextEpisode + ' не найдена в сезоне ' + n : 'Ничего не найдено', 'Повторить поиск', load));
                     refreshResume();
                     refreshFocus();
                 }
@@ -1896,7 +1912,7 @@
                 else load();
                 // Some cards contain only the episode that opened Showoff.
                 var movie = object.movie || {};
-                if (!movie.number_of_seasons && !(movie.seasons && movie.seasons.length) &&
+                if (!contextEpisode && !movie.number_of_seasons && !(movie.seasons && movie.seasons.length) &&
                         !initialResults[source.id] && !initialErrors[source.id]) loadInitial(source);
             });
             refreshFocus();
@@ -2510,13 +2526,86 @@
         if (current && current.component === 'iptv') bindIptv({type: 'create', component: 'iptv', object: current});
     }
 
+    function showoffCard(movie, source, context) {
+        var season = positiveInt(context && context.season);
+        var episode = positiveInt(context && context.episode);
+        var isSeries = season > 0 || movie.media_type === 'tv' || (movie.media_type !== 'movie' &&
+            !!(movie.first_air_date || movie.number_of_seasons || (movie.seasons && movie.seasons.length) ||
+            (!movie.release_date && (movie.name || movie.original_name))));
+        var title = $.trim(isSeries ? movie.name || movie.original_name || movie.title || movie.original_title || '' :
+            movie.title || movie.original_title || movie.name || movie.original_name || '');
+        if (!title) return false;
+        var seriesTitle = title;
+        if (season) title += ' ' + season + ' сезон';
+        if (episode) title += ' ' + episode + ' серия';
+        Lampa.Activity.push({component: 'showoff', url: '', movie: movie, search: title, title: title,
+            source: movie.source || source || 'tmdb',
+            series: isSeries, seriesTitle: seriesTitle, season: season, episode: episode});
+        return true;
+    }
+
+    function bindNativeEpisode(item, movie, activity) {
+        var data = item && item.data;
+        var params = data && data.params;
+        if (!movie || movie.adult || !activity || !params || typeof params.onEnter !== 'function' ||
+            item.showoffNativeEpisode || typeof item.render !== 'function') return;
+        var season = positiveInt(data.season_number);
+        var episode = positiveInt(data.episode_number);
+        // Keep specials without an exact positive season, upcoming items and announcement tiles native.
+        var now = new Date();
+        var today = [now.getFullYear(), ('0' + (now.getMonth() + 1)).slice(-2), ('0' + now.getDate()).slice(-2)].join('-');
+        var air = typeof data.air_date === 'string' && data.air_date.slice(0, 10);
+        if (!season || !episode || data.comeing || data.upcoming ||
+            (air && (data.left_days > 0 || /^\d{4}-\d{2}-\d{2}$/.test(air) && air > today))) return;
+        var node = item.render(true);
+        if (!node || typeof node.addEventListener !== 'function') return;
+        var nativeEnter = params.onEnter;
+        function canOpen() {
+            return Lampa.Activity.active() === activity && !(window.lampa_settings && window.lampa_settings.read_only) &&
+                (!Lampa.Component.get || Lampa.Component.get('showoff'));
+        }
+
+        // Lampa's own 'Mark' module reads this per-item callback on ordinary OK.
+        params.onEnter = function (selected) {
+            if (canOpen() && showoffCard(movie, activity.source, {season: season, episode: episode})) return;
+            return nativeEnter.apply(this, arguments);
+        };
+        node.addEventListener('hover:long', function () {
+            if (canOpen()) nativeEnter.call(params, item);
+        });
+        item.showoffNativeEpisode = true;
+    }
+
+    function bindNativeSeasonList(event) {
+        var activity = event.object;
+        var component = activity && activity.activity && activity.activity.component;
+        if (event.type !== 'init' || event.component !== 'episodes' || !activity || !activity.card ||
+            !component || typeof component.use !== 'function') return;
+        component.use({
+            onAppend: function (item) { bindNativeEpisode(item, activity.card, activity); }
+        });
+    }
+
+    function bindNativeEpisodeRow(event) {
+        var line = event.item;
+        var movie = event.data && event.data.movie;
+        var activity = event.link && event.link.object;
+        if (!line || !activity || !movie) return;
+        (line.items || []).forEach(function (item) { bindNativeEpisode(item, movie, activity); });
+        if (typeof line.use === 'function') line.use({
+            onAppend: function (item) { bindNativeEpisode(item, movie, activity); }
+        });
+    }
+
     function install() {
         if (window.showoffInstalled) return;
         window.showoffInstalled = true;
         if (direct) settings();
         installTv();
         Lampa.Component.add('showoff', ResultList);
+        Lampa.Listener.follow('activity', bindNativeSeasonList);
         Lampa.Listener.follow('full', function (event) {
+            if (event.type === 'build' && event.name === 'episodes') bindNativeEpisodeRow(event);
             if (event.type !== 'complite' || !event.data || !event.data.movie) return;
             var movie = event.data.movie;
             var root = event.object.activity.render();
@@ -2524,20 +2613,8 @@
             var button = $('<div class="full-start__button selector view--showoff">' +
                 '<svg><use xlink:href="#sprite-play"></use></svg><span>RUTUBE / VK Видео</span></div>');
             button.on('hover:enter', function (_, context) {
-                var season = Number(context && context.season) || 0;
-                var episode = Number(context && context.episode) || 0;
-                var isSeries = season > 0 || movie.media_type === 'tv' || (movie.media_type !== 'movie' &&
-                    !!(movie.first_air_date || movie.number_of_seasons || (movie.seasons && movie.seasons.length) ||
-                    (!movie.release_date && (movie.name || movie.original_name))));
-                var title = $.trim(isSeries ? movie.name || movie.original_name || movie.title || movie.original_title || '' :
-                    movie.title || movie.original_title || movie.name || movie.original_name || '');
-                if (!title) return Lampa.Noty.show('У карточки нет названия для поиска.');
-                var seriesTitle = title;
-                if (season > 0) title += ' ' + season + ' сезон';
-                if (episode > 0) title += ' ' + episode + ' серия';
-                Lampa.Activity.push({component: 'showoff', url: '', movie: movie, search: title, title: title,
-                    source: movie.source || event.object.source || 'tmdb',
-                    series: isSeries, seriesTitle: seriesTitle, season: season, episode: episode});
+                if (!showoffCard(movie, event.object.source, context))
+                    Lampa.Noty.show('У карточки нет названия для поиска.');
             });
             var sourcesPanel = root.find('.buttons--container').first();
             var mainPanel = root.find('.full-start-new__buttons, .full-start__buttons').first();
