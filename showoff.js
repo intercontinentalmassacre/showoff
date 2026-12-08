@@ -1038,6 +1038,10 @@
             });
         }
 
+        function resultStillVisible(node) {
+            return !!node && $.contains(scroll.render()[0], node);
+        }
+
         function showFilterMenu() {
             var items = [
                 {title: 'Источник: ' + sourceName(preferredSource()), value: 'source'},
@@ -1047,7 +1051,8 @@
             if (seasons.length) items.unshift({
                 title: seriesView === 'season' ? 'Сезон: ' + chooserFocus : 'Сезон', value: 'season'
             });
-            var context = lastFocus && $(lastFocus).data('showoff-menu');
+            var origin = lastFocus;
+            var context = resultStillVisible(origin) && $(origin).data('showoff-menu');
             if (context) {
                 items.push({title: context.title, separator: true});
                 items = items.concat(context.items());
@@ -1056,7 +1061,9 @@
                 title: 'Параметры Showoff',
                 items: items,
                 onSelect: function (item) {
+                    if (!current()) return;
                     if (item.run) {
+                        if (!resultStillVisible(origin)) return showFilterMenu();
                         Lampa.Controller.toggle('content');
                         item.run();
                     } else if (item.value === 'season') showSeasonChoice();
@@ -1103,7 +1110,7 @@
         function focusList() {
             var list = scroll.render();
             Lampa.Controller.collectionSet(list);
-            var focus = lastFocus && $.contains(list[0], lastFocus) ? lastFocus : false;
+            var focus = resultStillVisible(lastFocus) ? lastFocus : false;
             programmaticFocus = true;
             try { Lampa.Controller.collectionFocus(focus, list); }
             finally { programmaticFocus = false; }
@@ -1621,17 +1628,17 @@
             qualityRequest = null;
         }
 
-        function showChoices(title, choices) {
+        function showChoices(title, choices, result) {
             showSideMenu({
                 title: title,
                 items: choices,
                 onSelect: function (choice) {
-                    if (current()) {
-                        Lampa.Controller.toggle('content');
-                        choice.run();
-                    }
+                    if (!current()) return;
+                    if (!resultStillVisible(result)) return showFilterMenu();
+                    Lampa.Controller.toggle('content');
+                    choice.run();
                 },
-                onBack: function () { if (current()) Lampa.Controller.toggle('content'); }
+                onBack: function () { if (current()) showFilterMenu(); }
             });
         }
 
@@ -1641,7 +1648,7 @@
             item.addClass('showoff-loading').attr('aria-busy', 'true');
             function stillHere() {
                 return current() && Lampa.Controller.enabled().name === 'content' && lastFocus === origin &&
-                    $.contains(scroll.render()[0], episode.item[0]);
+                    resultStillVisible(item[0]);
             }
             function choice(height) {
                 var value = height ? String(height) : 'auto';
@@ -1655,7 +1662,7 @@
                 var heights = (data.qualities || []).map(Number).filter(function (height, i, all) {
                     return height > 0 && height === Math.floor(height) && isFinite(height) && all.indexOf(height) === i;
                 }).sort(function (a, b) { return b - a; });
-                showChoices('Качество видео', [choice(0)].concat(heights.map(choice)));
+                showChoices('Качество видео', [choice(0)].concat(heights.map(choice)), item[0]);
             }, function (message) { if (stillHere()) Lampa.Noty.show(message); });
             qualityRequest = xhr;
             xhr.always(function () {
