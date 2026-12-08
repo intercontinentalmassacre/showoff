@@ -749,6 +749,24 @@
         return entries && typeof entries === 'object' && !Array.isArray(entries) ? entries : {};
     }
 
+    function cardResumePoint(movie, source) {
+        if (!movie || !movie.id || movie.adult || movie.media_type === 'movie') return null;
+        var catalog = movie.source || source || 'tmdb';
+        var profile = watchedProfile();
+        var key = JSON.stringify([catalog, String(movie.id)]);
+        var point = resumeEntries(resumeStorage(profile))[key];
+        if (!point || !point.id || !positiveInt(point.season) || !positiveInt(point.episode) ||
+                !sources.some(function (provider) { return provider.id === point.source; })) return null;
+        var preference = Lampa.Storage.get('showoff_preferred_source', 'all');
+        if (preference !== point.source && sources.some(function (provider) { return provider.id === preference; })) return null;
+        var season = positiveInt(point.season), episode = positiveInt(point.episode);
+        var watched = Lampa.Storage.get(profile, {}) || {};
+        if (watched[JSON.stringify([[catalog, movie.id], season, episode])]) return null;
+        if (!matchesExactEpisode(point, season, episode, shortVideoLimit(movie.episode_run_time)) ||
+                !prepareTitleMatcher({movie: movie, source: catalog, series: true})(point)) return null;
+        return {season: season, episode: episode};
+    }
+
     function rememberPlayback(point) {
         if (!point) return;
         var entries = resumeEntries(point.storage);
@@ -2656,6 +2674,14 @@
         installTv();
         Lampa.Component.add('showoff', ResultList);
         Lampa.Listener.follow('activity', bindNativeSeasonList);
+        Lampa.Listener.follow('activity', function (event) {
+            var activity = event.object && event.object.activity;
+            if (event.type !== 'start' || event.component !== 'full' || !activity) return;
+            activity.render().find('.showoff--main').each(function () {
+                var refresh = $(this).data('showoff-card-resume');
+                if (refresh) refresh();
+            });
+        });
         Lampa.Listener.follow('full', function (event) {
             if (event.type === 'build' && event.name === 'episodes') bindNativeEpisodeRow(event);
             if (event.type !== 'complite' || !event.data || !event.data.movie) return;
@@ -2678,7 +2704,15 @@
             if (mainPanel.length) {
                 var mainButton = $('<div class="full-start__button selector showoff--main">' +
                     '<svg><use xlink:href="#sprite-play"></use></svg><span>RUTUBE / VK Видео</span></div>');
+                function refreshCardResume() {
+                    var point = cardResumePoint(movie, event.object.source);
+                    mainButton.toggleClass('showoff--resume-card', !!point).find('span')
+                        .text(point ? 'Продолжить · ' + point.season + '×' + point.episode : 'RUTUBE / VK Видео');
+                    mainButton.attr('aria-label', point ? 'Продолжить в Showoff: сезон ' + point.season + ', серия ' + point.episode : 'RUTUBE / VK Видео');
+                }
+                mainButton.data('showoff-card-resume', refreshCardResume);
                 mainButton.on('hover:enter', function () { button.trigger('hover:enter'); });
+                refreshCardResume();
                 var play = mainPanel.find('.button--play').first();
                 if (play.length) play.after(mainButton);
                 else mainPanel.prepend(mainButton);
