@@ -115,3 +115,42 @@ test('direct Android TV defaults to system playback without disabling the server
     assert.equal(launches[1].options.launch_player, 'inner');
     assert.deepEqual(modes, ['android', '', 'inner', '']);
 });
+
+test('bridge-local oversized fragments route only that channel to system playback after Back', () => {
+    const {api, calls, launches, StandardLoader, notices} = fixture();
+    api.launchTvPlayer({url:master, hls_type:'native'}, 'channel-one');
+    const loader = new launches[0].loader({});
+    const context = {url:'https://edge.rtbcdn.ru/segment.ts', responseType:'arraybuffer'};
+    const errors = [];
+    loader.load(context, {}, {onError: value => errors.push(value.code)});
+    calls.shift().handlers.complite({body:'[Response too large, skipped]'});
+    loader.load(context, {}, {onError: value => errors.push(value.code)});
+    calls.shift().handlers.complite({body:'[Response too large, skipped]'});
+    assert.deepEqual(errors,[413,413]);
+    assert.equal(notices.length,1);
+    assert.match(notices[0],/Назад/);
+    assert.equal(launches.length,1); // No surprise player launch in the current session.
+    api.launchTvPlayer({url:master+'?new-url=1',hls_type:'native'}, 'channel-one');
+    assert.equal(launches[1].options.launch_player,'android');
+    assert.equal(launches[1].loader, StandardLoader);
+    api.launchTvPlayer({url:master,hls_type:'native'}, 'channel-two');
+    assert.equal(launches[2].options.launch_player,'inner');
+    assert.notEqual(launches[2].loader, StandardLoader);
+    api.launchTvPlayer({url:'https://showoff.test/live/a.m3u8'}, 'channel-one');
+    assert.equal(launches[3].options.launch_player,'inner');
+});
+
+test('upstream HTTP errors never trigger Android bridge fallback', () => {
+    const {api,calls,launches,notices} = fixture();
+    api.launchTvPlayer({url:master},'channel-one');
+    const loader = new launches[0].loader({});
+    for (const status of [403,413,415]) {
+        let error;
+        loader.load({url:'https://edge.rtbcdn.ru/seg.ts',responseType:'arraybuffer'}, {}, {onError: e=>{error=e;}});
+        calls.shift().handlers.error({status});
+        assert.equal(error.code,status);
+    }
+    api.launchTvPlayer({url:master},'channel-one');
+    assert.equal(launches[1].options.launch_player,'inner');
+    assert.deepEqual(notices,[]);
+});

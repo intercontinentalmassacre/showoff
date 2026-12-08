@@ -2052,6 +2052,19 @@
     }
 
     var androidTvBinaryUnavailable = false;
+    var oversizedTvChannels = Object.create(null);
+
+    function offerSystemTvRetry() {
+        if (window.AndroidJS && typeof window.AndroidJS.openPlayer === 'function' && Lampa.Noty)
+            Lampa.Noty.show('Встроенный плеер не получил сегмент. Нажмите «Назад» и откройте канал снова в системном плеере.');
+    }
+
+    function rememberOversizedTvChannel(id) {
+        if (!id || oversizedTvChannels[id] || !window.AndroidJS ||
+                typeof window.AndroidJS.openPlayer !== 'function') return;
+        oversizedTvChannels[id] = true;
+        offerSystemTvRetry();
+    }
 
     function supportsAndroidTvBinary() {
         if (androidTvBinaryUnavailable || !window.AndroidJS || typeof window.AndroidJS.appVersion !== 'function') return false;
@@ -2077,7 +2090,7 @@
         if (Lampa.Noty) Lampa.Noty.show('Для переключения каналов стрелками обновите Lampa для Android или подключите сервер Showoff.');
     }
 
-    function withAndroidTvHls(url, change) {
+    function withAndroidTvHls(url, change, onOversize) {
         if (!androidTvHls(url)) return change();
         var defaults = Hls.DefaultConfig;
         var StandardLoader = defaults.loader;
@@ -2135,9 +2148,10 @@
                         }
                         if (binary && response.encoding !== 'base64') {
                             if (data === '[Response too large, skipped]') {
+                                if (onOversize) onOversize();
                                 return callbacks.onError({code: 413, text: 'Слишком большой сегмент HLS'}, context, null, stats);
                             }
-                            if (!androidTvBinaryUnavailable) notifyTvFallback();
+                            if (!androidTvBinaryUnavailable) offerSystemTvRetry();
                             androidTvBinaryUnavailable = true;
                             return callbacks.onError({code: 415, text: 'Android не поддерживает бинарную загрузку HLS'}, context, null, stats);
                         }
@@ -2171,18 +2185,22 @@
         finally { defaults.loader = StandardLoader; }
     }
 
-    function launchTvPlayer(options) {
+    function launchTvPlayer(options, channelId, onOversize) {
         var player = Lampa.Player;
-        var useNativeHttp = androidTvHls(options.url);
+        var retrySystem = oversizedTvChannels[channelId] || androidTvBinaryUnavailable;
+        var useNativeHttp = !oversizedTvChannels[channelId] && androidTvHls(options.url);
         var external = !useNativeHttp && rutubeMediaUrl(options.url) && Lampa.Platform.is('android') && window.AndroidJS &&
             typeof window.AndroidJS.openPlayer === 'function';
         var mode = external ? 'android' : 'inner';
         options.launch_player = mode;
         if (useNativeHttp) options.hls_type = 'hlsjs';
-        if (external && Lampa.Storage.get('showoff_tv_inner_android', false) === true) notifyTvFallback();
+        if (external && !retrySystem && Lampa.Storage.get('showoff_tv_inner_android', false) === true) notifyTvFallback();
         if (player.runas) player.runas(mode);
         try {
-            return withAndroidTvHls(options.url, function () { return player.iptv(options); });
+            if (!useNativeHttp) return player.iptv(options);
+            return withAndroidTvHls(options.url, function () { return player.iptv(options); }, onOversize || function () {
+                rememberOversizedTvChannel(channelId);
+            });
         } finally {
             if (player.runas) player.runas('');
         }
@@ -2230,6 +2248,10 @@
                     withAndroidTvHls(data.url, function () {
                         tv.redrawChannel();
                         tv.play();
+                    }, function () {
+                        if (!disposed && tv.playning() === options &&
+                                (playing.position === index || candidate && candidate.position === index))
+                            rememberOversizedTvChannel(channels[index].id);
                     });
                 }, function (message) {
                     if (disposed || version !== revision || tv.playning() !== options) return;
@@ -2271,7 +2293,9 @@
             Lampa.Keypad.listener.remove('keydown', arrow);
             Lampa.Player.listener.remove('destroy', dispose);
         }
-        launchTvPlayer(options);
+        launchTvPlayer(options, channels[position].id, function () {
+            if (!disposed && playing.position === position) rememberOversizedTvChannel(channels[position].id);
+        });
         return dispose;
     }
 
