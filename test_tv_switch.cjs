@@ -67,3 +67,45 @@ test('IPTV keeps the playing channel until the latest selection is ready', () =>
     assert.equal(key, null);
     assert.equal(closed, null);
 });
+
+test('public IPTV tunes direct broadcaster URLs without using the RUTUBE resolver', () => {
+    const channels = ['nhk','france24'].map(id => ({id, title:id, stream:'https://fixture.test/'+id+'.m3u8'}));
+    const tuned=[];
+    let options, selected, key;
+    const tv={
+        playning:()=>options,
+        nextChannel(){selected=options.onGetChannel(1);},
+        prevChannel(){selected=options.onGetChannel(0);},
+        play(){options.onPlay(selected);}
+    };
+    const scope={
+        Lampa:{
+            PlayerIPTV:tv,Controller:{enabled:()=>({name:'player'})},
+            Keypad:{listener:{follow(_,cb){key=cb;},remove(){}}},
+            Player:{listener:{follow(){},remove(){}}}
+        },
+        providerRequest(){throw new Error('Public HLS must not use the RUTUBE resolver');},
+        launchTvPlayer(input){options=input;options.onPlay(options.onGetChannel(0));}
+    };
+    const start=vm.runInNewContext(session+'\nstartTvSession',scope);
+    start(channels,0,{url:channels[0].stream},c=>tuned.push(c.id));
+    key({code:40,enabled:true,event:{preventDefault(){}}});
+    assert.equal(options.url,channels[1].stream);
+    assert.equal(selected.group,'IPTV');
+    key({code:38,enabled:true,event:{preventDefault(){}}});
+    assert.equal(options.url,channels[0].stream);
+    assert.deepEqual(tuned,['nhk','france24','nhk']);
+});
+
+test('the exported M3U contains the same HTTPS streams as the public IPTV screen', () => {
+    const snippet = source.slice(source.indexOf('    var publicTvChannels'), source.indexOf('    function openPublicTv('));
+    const presets = vm.runInNewContext(snippet + '\npublicTvChannels');
+    const playlist = fs.readFileSync(require.resolve('./open-iptv.m3u'), 'utf8').trim().split(/\r?\n/);
+    assert.equal(playlist.shift(), '#EXTM3U');
+    assert.equal(playlist.length, presets.length * 2);
+    Array.from(presets).forEach(({title,stream}, index) => {
+        assert.ok(stream.startsWith('https://'));
+        assert.equal(playlist[index * 2].split(',').pop(), title);
+        assert.equal(playlist[index * 2 + 1], stream);
+    });
+});

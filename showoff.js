@@ -2024,6 +2024,18 @@
     }
 
     var tvTitle = 'ТВ RUTUBE';
+    var publicTvTitle = 'Открытые эфиры IPTV';
+    var publicTvChannels = [
+        {id: 'public-nhk-world', title: 'NHK World-Japan', groups: ['Япония', 'English'],
+            stream: 'https://masterpl.hls.nhkworld.jp/hls/w/live/master.m3u8'},
+        {id: 'public-france-24-en', title: 'France 24 English', groups: ['Франция', 'English'],
+            stream: 'https://live.france24.com/hls/live/2037218/F24_EN_HI_HLS/master_5000.m3u8'}
+    ];
+
+    function openPublicTv() {
+        Lampa.Activity.push({component: 'showoff_tv', title: publicTvTitle, url: '', showoffPublicTv: true});
+    }
+
 
     function resultStyles() {
         if (typeof document === 'undefined' || document.getElementById('showoff-list-style')) return;
@@ -2252,7 +2264,7 @@
         function item(index, data) {
             var channel = channels[index];
             // Lampa inserts this name into its IPTV panel template.
-            return {position: index, name: String(channel.title).replace(/</g, '＜'), group: 'RUTUBE',
+            return {position: index, name: String(channel.title).replace(/</g, '＜'), group: channel.stream ? 'IPTV' : 'RUTUBE',
                 logo: channel.thumbnail, url: data.url, hls_type: data.hls_type};
         }
 
@@ -2276,6 +2288,11 @@
                 return playing;
             }
             if (candidate && candidate.position === index) return candidate;
+            if (channels[index] && channels[index].stream) {
+                cancel();
+                candidate = item(index, {url: channels[index].stream});
+                return candidate;
+            }
             if (index !== pending && channels[index]) {
                 cancel();
                 pending = index;
@@ -2324,6 +2341,7 @@
             event.event.preventDefault();
             if (up) tv.prevChannel();
             else tv.nextChannel();
+            if (candidate && channels[candidate.position].stream) tv.play();
         }
 
         function dispose() {
@@ -2338,8 +2356,9 @@
         return dispose;
     }
 
-    function TvChannels() {
+    function TvChannels(object) {
         var screen = this;
+        var publicTv = Boolean(object && object.showoffPublicTv);
         var scroll = new Lampa.Scroll({over: true, nopadding: true});
         var root = $('<div class="showoff-tv-screen"></div>');
         var head = $('<div class="showoff-tv-head"></div>').appendTo(root);
@@ -2381,8 +2400,13 @@
 
         function play(channel) {
             cancelStream();
+            if (channel.stream) return openResolved({url: channel.stream});
             screen.activity.loader(true);
-            stream = providerRequest('/play', {source: 'rutube', id: channel.id, live: 1}, function (data) {
+            stream = providerRequest('/play', {source: 'rutube', id: channel.id, live: 1}, openResolved, function (message) {
+                screen.activity.loader(false);
+                if (active()) Lampa.Noty.show(message);
+            });
+            function openResolved(data) {
                 screen.activity.loader(false);
                 if (!active()) return;
                 if (stopTv) stopTv();
@@ -2392,10 +2416,7 @@
                     })[0];
                     if (card) last = card;
                 });
-            }, function (message) {
-                screen.activity.loader(false);
-                if (active()) Lampa.Noty.show(message);
-            });
+            }
         }
 
         function channelCard(channel) {
@@ -2435,10 +2456,12 @@
             scroll.clear();
             head.empty();
             last = null;
-            var heading = $('<div class="showoff-tv-heading"><h2>Телеканалы</h2></div>').appendTo(head);
+            var heading = $('<div class="showoff-tv-heading"><h2></h2></div>').appendTo(head);
+            heading.find('h2').text(publicTv ? publicTvTitle : 'Телеканалы');
             $('<div class="showoff-tv-hint"></div>').text(favoritesOnly ?
                 'Удерживайте OK, чтобы убрать канал из избранного' : 'Удерживайте OK, чтобы добавить канал в избранное').appendTo(heading);
             var tools = $('<div class="showoff-tv-tools"></div>').appendTo(head);
+            if (!publicTv) tool(tools, 'Открытые эфиры IPTV', 'tv', openPublicTv);
             var search = tool(tools, filter || 'Найти канал', 'search', function () {
                 Lampa.Input.edit({title: 'Найти канал', value: filter, free: true, nosave: true}, function (value) {
                     if (!active()) return;
@@ -2510,7 +2533,9 @@
                 screen.activity.loader(false);
                 scroll.clear();
                 scroll.append($('<div class="settings-param-title"></div>').text(message));
-                last = tool(head.empty(), 'Повторить загрузку каналов', 'tv', load)[0];
+                head.empty();
+                last = tool(head, 'Повторить загрузку каналов', 'tv', load)[0];
+                tool(head, 'Открытые эфиры IPTV', 'tv', openPublicTv);
                 if (active() && Lampa.Controller.enabled().name === 'content') focus();
             });
         }
@@ -2520,7 +2545,13 @@
             scroll.minus(head);
             scroll.body().addClass('showoff-tv-body');
             root.append(scroll.render());
-            load();
+            if (publicTv) {
+                channels = publicTvChannels.slice();
+                draw();
+            } else {
+                tool(head, 'Открытые эфиры IPTV', 'tv', openPublicTv);
+                load();
+            }
         };
         this.render = function (js) { return js ? root[0] : root; };
         this.start = function () {
