@@ -38,6 +38,7 @@ test('native OK passes exact season+episode; long OK keeps the native menu', () 
     assert.equal(result.component,'showoff');
     assert.equal(result.season,2);
     assert.equal(result.episode,4);
+    assert.equal(result.showoffNativeEpisode,true);
     assert.equal(result.search,'Сериал 2 сезон 4 серия');
     f.handlers['hover:long']();
     assert.equal(f.pushes.length,1);

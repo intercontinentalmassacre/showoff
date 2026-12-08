@@ -840,7 +840,10 @@
             return Number(/[а-яё]/i.test(a) === russian) - Number(/[а-яё]/i.test(b) === russian);
         })[0];
         var screen = this;
-        var explorer = new Lampa.Explorer(object);
+        // A title entered in Lumen has no catalog card. Use Explorer's full-width results variant.
+        var explorerOptions = object.movie || object.card ? object :
+            Object.assign({}, object, {params: Object.assign({}, object.params, {noinfo: true})});
+        var explorer = new Lampa.Explorer(explorerOptions);
         var scroll = new Lampa.Scroll({mask: true, over: true});
         var pending = [];
         var lastFocus;
@@ -1943,7 +1946,10 @@
                 down: function () { Lampa.Controller.toggle('content'); },
                 right: openFilterMenu,
                 left: function () { Lampa.Controller.toggle('menu'); },
-                back: function () { Lampa.Controller.toggle('content'); }
+                back: function () {
+                    if (object.showoffNativeEpisode) Lampa.Activity.backward();
+                    else Lampa.Controller.toggle('content');
+                }
             });
             Lampa.Controller.add('content', {
                 toggle: focusList,
@@ -1955,9 +1961,9 @@
                 right: openFilterMenu,
                 left: function () { Lampa.Controller.toggle('menu'); },
                 back: function () {
-                    if (series && seriesView !== 'seasons') {
-                        showInitialView('seasons');
-                    } else Lampa.Activity.backward();
+                    // A specific native episode is a depth-one detour, not a Showoff season browser.
+                    if (object.showoffNativeEpisode || !series || seriesView === 'seasons') Lampa.Activity.backward();
+                    else showInitialView('seasons');
                 }
             });
             Lampa.Controller.toggle('content');
@@ -2540,7 +2546,8 @@
         if (episode) title += ' ' + episode + ' серия';
         Lampa.Activity.push({component: 'showoff', url: '', movie: movie, search: title, title: title,
             source: movie.source || source || 'tmdb',
-            series: isSeries, seriesTitle: seriesTitle, season: season, episode: episode});
+            series: isSeries, seriesTitle: seriesTitle, season: season, episode: episode,
+            showoffNativeEpisode: Boolean(season && episode && context && context.nativeEpisode)});
         return true;
     }
 
@@ -2567,7 +2574,7 @@
 
         // Lampa's own 'Mark' module reads this per-item callback on ordinary OK.
         params.onEnter = function (selected) {
-            if (canOpen() && showoffCard(movie, activity.source, {season: season, episode: episode})) return;
+            if (canOpen() && showoffCard(movie, activity.source, {season: season, episode: episode, nativeEpisode: true})) return;
             return nativeEnter.apply(this, arguments);
         };
         node.addEventListener('hover:long', function () {
@@ -2627,7 +2634,9 @@
                 var mainButton = $('<div class="full-start__button selector showoff--main">' +
                     '<svg><use xlink:href="#sprite-play"></use></svg><span>RUTUBE / VK Видео</span></div>');
                 mainButton.on('hover:enter', function () { button.trigger('hover:enter'); });
-                mainPanel.prepend(mainButton);
+                var play = mainPanel.find('.button--play').first();
+                if (play.length) play.after(mainButton);
+                else mainPanel.prepend(mainButton);
             } else if (!sourcesPanel.length) {
                 root.append(button);
             }
