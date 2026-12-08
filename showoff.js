@@ -2686,6 +2686,7 @@
                 root.append(button);
             }
         });
+        if (typeof Lampa.Listener.send === 'function') Lampa.Listener.send('showoff', {type: 'ready'});
     }
 
     if (window.appready) install();
